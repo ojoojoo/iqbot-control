@@ -5,3 +5,6 @@ build/
 *.jks
 *.class
 *.dex
+
+# local dev screenshots in the work folder
+/*.png
