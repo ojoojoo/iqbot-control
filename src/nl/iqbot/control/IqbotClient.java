@@ -1,0 +1,734 @@
+package nl.iqbot.control;
+
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothSocket;
+import android.util.Log;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.UUID;
+
+/**
+ * Transport + protocol session for an I-Qbot / I-Droid01 over Bluetooth SPP.
+ *
+ * Handshake mirrors the original MIDlet: maxSpeed 230400 (SETUP speed byte 24).
+ * Unlike the original it also advertises the VIDEO capability - no shipped
+ * client ever did, so the robot's response to it is genuinely unexplored.
+ */
+public class IqbotClient implements ChunkReader.Listener {
+
+    private static final UUID SPP_UUID =
+            UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+
+    private static final int MAX_SPEED = 230400;
+
+    private static final int HANDSHAKE_TIMEOUT_MS = 8000;
+    private static final int REG_TIMEOUT_MS = 3000;
+    private static final int VIDEO_TIMEOUT_MS = 6000;
+
+    /* video state, mirroring VideoHandler$State.id */
+    private static final int V_IDLE = 0;
+    private static final int V_CONFIGURED = 1;
+    private static final int V_STREAMING = 2;
+
+    public interface Listener {
+        void onConnected(int negotiatedCapabilities, int negotiatedSpeed);
+        void onDisconnected(String reason);
+        void onLog(String line);
+    }
+
+    public interface VideoListener {
+        /** argb is width*height pixels, already converted from the wire format. */
+        void onFrame(int[] argb, int width, int height);
+        void onVideoState(String state);
+    }
+
+    private final Object regLock = new Object();
+    private final Object regSignal = new Object();
+    private final Object setupSignal = new Object();
+    private final Object videoSignal = new Object();
+
+    private BluetoothSocket socket;
+    private InputStream in;
+    private OutputStream out;
+
+    private final ChunkWriter writer = new ChunkWriter();
+    private final ChunkReader reader = new ChunkReader();
+    private Thread readerThread;
+
+    private volatile boolean connected;
+    private volatile int capabilityMask;
+    private volatile int negotiatedSpeed;
+    private volatile boolean setupSeen;
+
+    private int[] regData;
+    private boolean regOk;
+    private boolean regErr;
+
+    /* video */
+    private volatile int videoState = V_IDLE;
+    private volatile boolean videoConfigSeen;
+    private volatile boolean videoStartSeen;
+    private volatile boolean videoStopSeen;
+    private volatile int frameWidth, frameHeight, bitsPerPixel, pixelFormat, frameRate;
+    private volatile int requestedBpp = 16;
+    private volatile int reportedBpp;
+    private volatile int frameBytes;
+    private volatile int blockSize;
+    private byte[] blockBuffer;
+    private byte[] frameBuffer;
+    private int frameFill;
+    private int[] argb;
+    private long framesSeen;
+
+    /** When set, the first few complete raw frames are written here. */
+    public volatile java.io.File rawDumpDir;
+
+    private Listener listener;
+    private VideoListener videoListener;
+
+    public void setListener(Listener l) {
+        this.listener = l;
+    }
+
+    public void setVideoListener(VideoListener l) {
+        this.videoListener = l;
+    }
+
+    public boolean isConnected() {
+        return connected;
+    }
+
+    public boolean isStreaming() {
+        return videoState == V_STREAMING;
+    }
+
+    public int getNegotiatedCapabilities() {
+        return capabilityMask;
+    }
+
+    private void log(String s) {
+        Log.i("IQBOT", s);
+        Listener l = listener;
+        if (l != null) l.onLog(s);
+    }
+
+    private void videoState(String s) {
+        VideoListener v = videoListener;
+        if (v != null) v.onVideoState(s);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* connection                                                          */
+    /* ------------------------------------------------------------------ */
+
+    /** Blocking. Call from a worker thread. */
+    public void connect(BluetoothDevice device) throws IOException {
+        if (connected) throw new IOException("already connected");
+
+        log("Opening RFCOMM to " + device.getAddress());
+        socket = device.createRfcommSocketToServiceRecord(SPP_UUID);
+        socket.connect();
+
+        in = socket.getInputStream();
+        out = socket.getOutputStream();
+
+        reader.setListener(this);
+        reader.attachInput(in);
+        writer.attachOutput(out);
+
+        setupSeen = false;
+        videoState = V_IDLE;
+        framesSeen = 0;
+
+        int want = Proto.CAP_INTERNAL | Proto.CAP_VIDEO;
+        capabilityMask = want;
+
+        readerThread = new Thread(new Runnable() {
+            public void run() {
+                readLoop();
+            }
+        }, "iqbot-reader");
+        readerThread.setDaemon(true);
+        readerThread.start();
+
+        log("Sending SETUP cap=0x" + Integer.toHexString(want)
+                + " speed=" + MAX_SPEED + " (byte " + (MAX_SPEED / 9600) + ")");
+        writer.sendSetup(want, MAX_SPEED);
+
+        synchronized (setupSignal) {
+            long deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS;
+            while (!setupSeen) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) break;
+                try {
+                    setupSignal.wait(left);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+
+        if (!setupSeen) {
+            closeQuietly();
+            throw new IOException("robot did not answer SETUP within "
+                    + HANDSHAKE_TIMEOUT_MS + " ms");
+        }
+
+        if ((capabilityMask & Proto.CAP_VIDEO) == 0) {
+            log("Robot did not accept the VIDEO capability (mask 0x"
+                    + Integer.toHexString(capabilityMask) + ") - video unavailable");
+        } else {
+            log("Robot accepted VIDEO capability");
+        }
+
+        connected = true;
+        Listener l = listener;
+        if (l != null) l.onConnected(capabilityMask, negotiatedSpeed);
+    }
+
+    public void disconnect() {
+        if (socket == null) return;
+        try {
+            if (connected) writer.sendDisconnect();
+        } catch (IOException ignored) {
+        }
+        closeQuietly();
+        fireDisconnected("closed by user");
+    }
+
+    private void closeQuietly() {
+        connected = false;
+        videoState = V_IDLE;
+        reader.cancel();
+        writer.detachOutput();
+        try { if (socket != null) socket.close(); } catch (IOException ignored) { }
+        socket = null;
+        in = null;
+        out = null;
+        synchronized (regSignal) { regSignal.notifyAll(); }
+        synchronized (setupSignal) { setupSignal.notifyAll(); }
+        synchronized (videoSignal) { videoSignal.notifyAll(); }
+    }
+
+    private boolean disconnectFired;
+
+    private synchronized void fireDisconnected(String reason) {
+        if (disconnectFired) return;
+        disconnectFired = true;
+        Listener l = listener;
+        if (l != null) l.onDisconnected(reason);
+    }
+
+    private void readLoop() {
+        disconnectFired = false;
+        String reason = "stream ended";
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                if (!reader.receiveChunk()) break;
+            }
+        } catch (IOException e) {
+            reason = "link lost: " + e.getMessage();
+        } catch (RuntimeException e) {
+            reason = "reader error: " + e;
+        }
+        boolean wasConnected = connected;
+        closeQuietly();
+        if (wasConnected) fireDisconnected(reason);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* video                                                               */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Configure then start the stream. Blocking; call from a worker thread.
+     *
+     * @param width      must be a multiple of 8; height is derived by the
+     *                   robot as 6 * (width / 8), so the frame is always 4:3
+     * @param bpp        8 or 16 (only 16 can be rendered)
+     * @param fmt        pixel format, 0..127; meaning undocumented
+     * @param fps        frames per second
+     */
+    public void startVideo(int width, int bpp, int fmt, int fps) throws IOException {
+        if (!connected) throw new IOException("not connected");
+        if ((capabilityMask & Proto.CAP_VIDEO) == 0) {
+            throw new IOException("robot did not negotiate the VIDEO capability");
+        }
+        if ((width & 7) != 0) {
+            throw new IllegalArgumentException("width must be a multiple of 8");
+        }
+        int height = 6 * (width / 8);
+
+        // The robot refuses VIDEO_CONFIG while streaming, so switching
+        // resolution means stopping cleanly first.
+        if (videoState == V_STREAMING) {
+            log("restarting stream for new settings");
+            stopVideo();
+        }
+
+        /* --- configure --- */
+        videoConfigSeen = false;
+        videoState = V_IDLE;
+        requestedBpp = bpp;
+        log("tx VIDEO_CONFIG " + width + "x" + height + " " + bpp + "bpp fmt="
+                + fmt + " " + fps + "fps");
+        videoState("configuring");
+        writer.sendConfigVideo(width, height, bpp, fmt, fps);
+
+        if (!await(videoSignal, VIDEO_TIMEOUT_MS, "config")) {
+            videoState("no reply to VIDEO_CONFIG");
+            throw new IOException("robot never answered VIDEO_CONFIG - it most "
+                    + "likely does not implement video");
+        }
+
+        /* --- start --- */
+        int wantBlock = frameWidth * frameHeight * frameRate / 10;
+        if (wantBlock <= 0) wantBlock = frameWidth * frameHeight;
+        while (wantBlock > 0xFFFF) wantBlock /= 2;
+        if (wantBlock > 0 && (frameWidth * frameHeight) % wantBlock != 0) {
+            wantBlock = frameWidth * frameHeight;
+        }
+
+        videoStartSeen = false;
+        log("tx VIDEO_START blockSize=" + wantBlock);
+        videoState("starting");
+        writer.sendStartVideo(wantBlock);
+
+        if (!await(videoSignal, VIDEO_TIMEOUT_MS, "start")) {
+            videoState("no reply to VIDEO_START");
+            throw new IOException("robot never answered VIDEO_START");
+        }
+        videoState("streaming " + frameWidth + "x" + frameHeight);
+    }
+
+    public void stopVideo() throws IOException {
+        if (!connected) return;
+        if (videoState != V_STREAMING) return;
+        videoStopSeen = false;
+        log("tx VIDEO_STOP");
+        writer.sendStopVideo();
+        await(videoSignal, VIDEO_TIMEOUT_MS, "stop");
+        videoState = V_CONFIGURED;
+        videoState("stopped");
+    }
+
+    private boolean await(Object monitor, int timeoutMs, String what) {
+        synchronized (monitor) {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (connected) {
+                if ("config".equals(what) && videoConfigSeen) return true;
+                if ("start".equals(what) && videoStartSeen) return true;
+                if ("stop".equals(what) && videoStopSeen) return true;
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) return false;
+                try {
+                    monitor.wait(left);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    public void onVideoConfig(int w, int h, int bpp, int fmt, int fps) {
+        frameWidth = w;
+        frameHeight = h;
+        reportedBpp = bpp;
+        // The robot reports 8 bpp but demonstrably streams 16 bpp RGB565:
+        // decoding its frames as 8 bpp yields half-frames of dithered noise,
+        // while 16 bpp big-endian yields a clean picture. Trust what we asked
+        // for, not what it claims.
+        bitsPerPixel = requestedBpp;
+        pixelFormat = fmt;
+        frameRate = fps;
+        frameBytes = w * h * bitsPerPixel / 8;
+        log("rx VIDEO_CONFIG " + w + "x" + h + " reported " + bpp + "bpp (using "
+                + bitsPerPixel + ") fmt=" + fmt
+                + " " + fps + "fps  (frame = " + frameBytes + " bytes)");
+        videoState = V_CONFIGURED;
+        synchronized (videoSignal) {
+            videoConfigSeen = true;
+            videoSignal.notifyAll();
+        }
+    }
+
+    public void onVideoStart(int rawFirst, int rawSecond) {
+        // The writer sends MSB first; the original reader decoded LSB first.
+        // Take whichever reading actually divides a frame.
+        int msbFirst = (rawFirst << 8) | rawSecond;
+        int lsbFirst = rawFirst | (rawSecond << 8);
+
+        int chosen;
+        String why;
+        if (msbFirst > 0 && frameBytes % msbFirst == 0 && msbFirst <= frameBytes) {
+            chosen = msbFirst; why = "MSB-first";
+        } else if (lsbFirst > 0 && frameBytes % lsbFirst == 0 && lsbFirst <= frameBytes) {
+            chosen = lsbFirst; why = "LSB-first";
+        } else {
+            chosen = msbFirst > 0 ? msbFirst : lsbFirst;
+            why = "neither divides the frame - guessing MSB-first";
+        }
+
+        log("rx VIDEO_START raw=[" + rawFirst + "," + rawSecond + "] -> block "
+                + chosen + " (" + why + ")");
+
+        blockSize = chosen;
+        if (blockSize <= 0 || blockSize > 1 << 20) {
+            log("implausible block size " + blockSize + " - not streaming");
+            return;
+        }
+        blockBuffer = new byte[blockSize];
+        if (frameBytes > 0) {
+            frameBuffer = new byte[frameBytes];
+            argb = new int[frameWidth * frameHeight];
+        }
+        frameFill = 0;
+        framesSeen = 0;
+        videoState = V_STREAMING;
+        synchronized (videoSignal) {
+            videoStartSeen = true;
+            videoSignal.notifyAll();
+        }
+    }
+
+    public void onVideoStop() {
+        log("rx VIDEO_STOP");
+        videoState = V_CONFIGURED;
+        synchronized (videoSignal) {
+            videoStopSeen = true;
+            videoSignal.notifyAll();
+        }
+    }
+
+    public byte[] onVideoGetBlock() {
+        if (videoState != V_STREAMING) return null;
+        return blockBuffer;
+    }
+
+    public void onVideoSetBlock(byte[] block) {
+        byte[] frame = frameBuffer;
+        if (frame == null || block == null) return;
+
+        int n = Math.min(block.length, frame.length - frameFill);
+        if (n > 0) {
+            System.arraycopy(block, 0, frame, frameFill, n);
+            frameFill += n;
+        }
+        if (frameFill < frame.length) return;
+
+        frameFill = 0;
+        framesSeen++;
+
+        if (rawDumpDir != null && framesSeen <= 3) dumpRaw(frame, (int) framesSeen);
+
+        int[] px = argb;
+        if (px == null) return;
+
+        if (bitsPerPixel == 16) {
+            convert16To32(frame, px);
+        } else {
+            // 8bpp layout is unknown; show it as greyscale so something is
+            // visible rather than nothing.
+            for (int i = 0, n2 = Math.min(px.length, frame.length); i < n2; i++) {
+                int g = frame[i] & 0xFF;
+                px[i] = 0xFF000000 | (g << 16) | (g << 8) | g;
+            }
+        }
+
+        VideoListener v = videoListener;
+        if (v != null) v.onFrame(px, frameWidth, frameHeight);
+    }
+
+    /**
+     * RGB565, BIG-endian (high byte first), with proper bit replication.
+     *
+     * Note this differs from midlet.graphics.ExtendedImage.convertImage16To32,
+     * which is little-endian and decodes the shipped 80x60.b16 asset correctly.
+     * The live camera stream is byte-swapped relative to that asset: decoding
+     * live frames little-endian gives colour noise, big-endian gives a clean
+     * picture. Verified against captured frames from the robot.
+     */
+    static void convert16To32(byte[] src, int[] dst) {
+        int n = dst.length;
+        if (n * 2 > src.length) n = src.length / 2;
+        int j = 0;
+        for (int i = 0; i < n; i++) {
+            int hi = src[j++] & 0xFF;
+            int lo = src[j++] & 0xFF;
+            int r5 = (hi >> 3) & 0x1F;
+            int g6 = ((hi & 0x07) << 3) | ((lo >> 5) & 0x07);
+            int b5 = lo & 0x1F;
+            int r8 = (r5 << 3) | (r5 >> 2);
+            int g8 = (g6 << 2) | (g6 >> 4);
+            int b8 = (b5 << 3) | (b5 >> 2);
+            dst[i] = 0xFF000000 | (r8 << 16) | (g8 << 8) | b8;
+        }
+    }
+
+    private void dumpRaw(byte[] frame, int index) {
+        try {
+            java.io.File f = new java.io.File(rawDumpDir, "frame" + index + ".raw");
+            java.io.FileOutputStream os = new java.io.FileOutputStream(f);
+            os.write(frame);
+            os.close();
+            log("wrote raw frame " + index + " (" + frame.length + " bytes) to " + f);
+        } catch (java.io.IOException e) {
+            log("raw dump failed: " + e.getMessage());
+        }
+    }
+    public long getFramesSeen() {
+        return framesSeen;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* register access                                                     */
+    /* ------------------------------------------------------------------ */
+
+    public boolean writeRegister(int module, int reg, int[] values)
+            throws IOException {
+        if (!connected) throw new IOException("not connected");
+        if (values.length < 1 || values.length > 3) {
+            throw new IllegalArgumentException("values must be 1..3 bytes");
+        }
+        synchronized (regLock) {
+            synchronized (regSignal) {
+                regOk = false; regErr = false; regData = null;
+            }
+            switch (values.length) {
+                case 1:
+                    writer.sendWriteInternalReg1(module, reg, values[0]);
+                    break;
+                case 2:
+                    writer.sendWriteInternalReg2(module, reg, values[0], values[1]);
+                    break;
+                default:
+                    writer.sendWriteInternalReg3(module, reg,
+                            values[0], values[1], values[2]);
+                    break;
+            }
+            synchronized (regSignal) {
+                awaitResponse();
+                if (regErr) {
+                    log("write NAK from robot: module " + module + " reg " + reg
+                            + " value " + values[0]);
+                    return false;
+                }
+                if (!regOk) {
+                    log("write TIMEOUT (no ack): module " + module + " reg " + reg
+                            + " value " + values[0]);
+                    return false;
+                }
+                log("write ok: module " + module + " reg " + reg
+                        + " value " + values[0]);
+                return true;
+            }
+        }
+    }
+
+    public boolean writeRegister(int module, int reg, int value) throws IOException {
+        return writeRegister(module, reg, new int[] { value });
+    }
+
+    public int[] readRegister(int module, int reg, int count) throws IOException {
+        if (!connected) throw new IOException("not connected");
+        if (count < 1 || count > 3) {
+            throw new IllegalArgumentException("count must be 1..3");
+        }
+        synchronized (regLock) {
+            synchronized (regSignal) {
+                regOk = false; regErr = false; regData = null;
+            }
+            switch (count) {
+                case 1: writer.sendReadInternalReg1(module, reg); break;
+                case 2: writer.sendReadInternalReg2(module, reg); break;
+                default: writer.sendReadInternalReg3(module, reg); break;
+            }
+            synchronized (regSignal) {
+                awaitResponse();
+                if (regErr) {
+                    log("read NAK from robot: module " + module + " reg " + reg);
+                    return null;
+                }
+                if (regData == null) {
+                    log("read TIMEOUT: module " + module + " reg " + reg);
+                }
+                return regData;
+            }
+        }
+    }
+
+    private void awaitResponse() {
+        long deadline = System.currentTimeMillis() + REG_TIMEOUT_MS;
+        while (!regOk && !regErr && regData == null && connected) {
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) break;
+            try {
+                regSignal.wait(left);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* ChunkReader.Listener - control plane                                */
+    /* ------------------------------------------------------------------ */
+
+    public void onChunk(int id) { }
+
+    public void onPing() {
+        try {
+            writer.sendPong();
+        } catch (IOException e) {
+            log("failed to answer PING: " + e.getMessage());
+        }
+    }
+
+    public void onPong() { }
+
+    public void onSetup(int mask, int speed) {
+        capabilityMask = capabilityMask & mask;
+        negotiatedSpeed = speed;
+        log("rx SETUP mask=0x" + Integer.toHexString(mask) + " speed=" + speed);
+        synchronized (setupSignal) {
+            setupSeen = true;
+            setupSignal.notifyAll();
+        }
+    }
+
+    public void onRegData(int[] values) {
+        synchronized (regSignal) {
+            regData = values;
+            regSignal.notifyAll();
+        }
+    }
+
+    public void onReadError() {
+        synchronized (regSignal) {
+            regErr = true;
+            regSignal.notifyAll();
+        }
+    }
+
+    public void onWriteOk() {
+        synchronized (regSignal) {
+            regOk = true;
+            regSignal.notifyAll();
+        }
+    }
+
+    public void onWriteError() {
+        synchronized (regSignal) {
+            regErr = true;
+            regSignal.notifyAll();
+        }
+    }
+
+    public void onUnknownChunk(int id) {
+        log("unexpected chunk " + id + " - stream may be out of sync");
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* high level helpers (semantics from KeyboardCanvas.keyPushed)        */
+    /* ------------------------------------------------------------------ */
+
+    public void drive(boolean forward, int speed) throws IOException {
+        writeRegister(Proto.MOD_BASE,
+                forward ? Proto.BASE_FORWARD : Proto.BASE_BACKWARD, speed);
+    }
+
+    public void stop() throws IOException {
+        writeRegister(Proto.MOD_BASE, Proto.BASE_FORWARD, Proto.SPEED_STOP);
+    }
+
+    public void curve(boolean travellingForward, int turnValue) throws IOException {
+        writeRegister(Proto.MOD_BASE,
+                travellingForward ? Proto.BASE_ROTATE_FWD_CW : Proto.BASE_ROTATE_BWD_CCW,
+                turnValue);
+    }
+
+    public void spin(boolean clockwise, int spinValue) throws IOException {
+        writeRegister(Proto.MOD_BASE,
+                clockwise ? Proto.BASE_ROTATE_FWD_CW : Proto.BASE_ROTATE_BWD_CCW,
+                spinValue);
+    }
+
+    public void headTilt(boolean up, int position) throws IOException {
+        int p = clamp(position, 0, Proto.HEAD_TILT_MAX);
+        writeRegister(Proto.MOD_HEAD,
+                up ? Proto.HEAD_TILT_UP : Proto.HEAD_TILT_DOWN, p);
+    }
+
+    public void headPan(boolean left, int position) throws IOException {
+        int p = clamp(position, 0, Proto.HEAD_PAN_MAX);
+        writeRegister(Proto.MOD_HEAD,
+                left ? Proto.HEAD_PAN_LEFT : Proto.HEAD_PAN_RIGHT, p);
+    }
+
+    public void ledOn(int mask) throws IOException {
+        writeRegister(Proto.MOD_HEAD, Proto.HEAD_LED_ON, mask & 0xFF);
+    }
+
+    public void ledOff(int mask) throws IOException {
+        writeRegister(Proto.MOD_HEAD, Proto.HEAD_LED_OFF, mask & 0xFF);
+    }
+
+    public void ledBlink(int mask) throws IOException {
+        writeRegister(Proto.MOD_HEAD, Proto.HEAD_LED_BLINK, mask & 0xFF);
+    }
+
+    public void sayPhrase(int phrase) throws IOException {
+        writeRegister(Proto.MOD_VOICE, Proto.VOICE_PHRASE, phrase & 0xFF);
+    }
+
+    public void message(int action, int slot) throws IOException {
+        writeRegister(Proto.MOD_VOICE, Proto.VOICE_MESSAGE,
+                action | (slot & Proto.MSG_MASK));
+    }
+
+    public void speakTemperature() throws IOException {
+        int[] t = readRegister(Proto.MOD_ARMS, Proto.ARMS_TEMPERATURE, 1);
+        if (t != null) {
+            writeRegister(Proto.MOD_VOICE, Proto.VOICE_TEMPERATURE, t);
+        }
+    }
+
+    public int[] readBatteries() throws IOException {
+        int[] mind = readRegister(Proto.MOD_MOTHERBOARD, Proto.MB_BATTERY_MIND, 1);
+        int[] body = readRegister(Proto.MOD_MOTHERBOARD, Proto.MB_BATTERY_BODY, 1);
+        if (mind == null || body == null) return null;
+        return new int[] { mind[0], body[0] };
+    }
+
+    public Integer readTemperature() throws IOException {
+        int[] t = readRegister(Proto.MOD_ARMS, Proto.ARMS_TEMPERATURE, 1);
+        return t == null ? null : Integer.valueOf(t[0]);
+    }
+
+    public void hip(int value) throws IOException {
+        writeRegister(Proto.MOD_BASE, Proto.BASE_HIP, value & 0xFF);
+    }
+
+    public void arm(boolean left, int position) throws IOException {
+        writeRegister(Proto.MOD_ARMS,
+                left ? Proto.ARMS_LEFT : Proto.ARMS_RIGHT, position & 0xFF);
+    }
+
+    public void chassisLights(int value) throws IOException {
+        writeRegister(Proto.MOD_ARMS, Proto.ARMS_LIGHTS, value & 0xFF);
+    }
+
+    public void sleep() throws IOException {
+        writeRegister(Proto.MOD_HEAD, Proto.HEAD_SLEEP, Proto.HEAD_POWER_STANDBY);
+    }
+
+    private static int clamp(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+}

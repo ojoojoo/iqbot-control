@@ -1,0 +1,1432 @@
+package nl.iqbot.control;
+
+import android.Manifest;
+import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * I-Qbot Control - a modern replacement for the 2006 J2ME MIDlet
+ * "I-Droid01 Mobile Control" by RoboTech srl.
+ *
+ * Feature parity with the original phone client: connect over Bluetooth SPP,
+ * drive the base, move the head, drive the eye/ear LEDs, speak phrases and
+ * handle voice messages, read batteries and temperature. (The original phone
+ * client registered only the INTERNAL capability, so it had no video either.)
+ */
+public class MainActivity extends Activity
+        implements IqbotClient.Listener, IqbotClient.VideoListener {
+
+    private static final int REQ_BT = 1001;
+
+    private final IqbotClient client = new IqbotClient();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+
+    private BluetoothAdapter adapter;
+    private final List<BluetoothDevice> devices = new ArrayList<BluetoothDevice>();
+
+    private Spinner deviceSpinner;
+    private Button connectButton;
+    private TextView statusView;
+    private TextView logView;
+    private TextView readingsView;
+
+    private int speed = Proto.SPEED_SLOW;
+    private boolean travellingForward = true;
+    private int panPos = Proto.HEAD_PAN_MAX / 2;
+    private int tiltPos = Proto.HEAD_TILT_MAX / 2;
+    private int messageSlot = 1;
+
+    private CheckBox cbLeftEar, cbRightEar, cbLeftYellow, cbRightYellow;
+    private CheckBox cbLeftRed, cbRightRed, cbLeftGreen, cbRightGreen;
+    private EditText phraseInput;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        client.setListener(this);
+        client.setVideoListener(this);
+        client.rawDumpDir = getExternalFilesDir(null);
+
+        BluetoothManager bm = (BluetoothManager) getSystemService(BLUETOOTH_SERVICE);
+        adapter = bm == null ? null : bm.getAdapter();
+
+        setContentView(buildUi());
+        setupTitleBar();
+
+        if (adapter == null) {
+            setStatus("No Bluetooth adapter on this device", Color.RED);
+            connectButton.setEnabled(false);
+            return;
+        }
+        ensurePermission();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        io.shutdownNow();
+        client.disconnect();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* permissions                                                         */
+    /* ------------------------------------------------------------------ */
+
+    private void ensurePermission() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(
+                        new String[] { Manifest.permission.BLUETOOTH_CONNECT }, REQ_BT);
+                return;
+            }
+        }
+        refreshDevices();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        if (code != REQ_BT) return;
+        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+            refreshDevices();
+        } else {
+            setStatus("Bluetooth permission denied", Color.RED);
+            log("Without BLUETOOTH_CONNECT the paired-device list stays empty.");
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* device list                                                         */
+    /* ------------------------------------------------------------------ */
+
+    private void refreshDevices() {
+        devices.clear();
+        List<String> labels = new ArrayList<String>();
+        try {
+            if (!adapter.isEnabled()) {
+                setStatus("Bluetooth is off - switch it on in Settings", Color.RED);
+            }
+            for (BluetoothDevice d : adapter.getBondedDevices()) {
+                devices.add(d);
+                String name = d.getName();
+                labels.add((name == null ? "(unnamed)" : name) + "  " + d.getAddress());
+            }
+        } catch (SecurityException se) {
+            setStatus("Bluetooth permission missing", Color.RED);
+            return;
+        }
+
+        if (labels.isEmpty()) {
+            labels.add("No paired devices - pair I-Droid01 first (PIN 0000)");
+        }
+        ArrayAdapter<String> ad = new ArrayAdapter<String>(
+                this, android.R.layout.simple_spinner_item, labels);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        deviceSpinner.setAdapter(ad);
+
+        // Preselect anything that looks like the robot.
+        for (int i = 0; i < devices.size(); i++) {
+            String n = null;
+            try { n = devices.get(i).getName(); } catch (SecurityException ignored) { }
+            if (n != null && n.toLowerCase().contains("droid")) {
+                deviceSpinner.setSelection(i);
+                break;
+            }
+        }
+        if (!devices.isEmpty()) {
+            setStatus("Ready - pick the robot and connect", Color.LTGRAY);
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* connection                                                          */
+    /* ------------------------------------------------------------------ */
+
+    private void toggleConnection() {
+        if (client.isConnected()) {
+            io.execute(new Runnable() {
+                public void run() { client.disconnect(); }
+            });
+            return;
+        }
+        int pos = deviceSpinner.getSelectedItemPosition();
+        if (pos < 0 || pos >= devices.size()) {
+            toast("Pair the robot in Android Settings first (PIN 0000)");
+            return;
+        }
+        final BluetoothDevice device = devices.get(pos);
+        setStatus("Connecting...", Color.YELLOW);
+        connectButton.setEnabled(false);
+        io.execute(new Runnable() {
+            public void run() {
+                try {
+                    client.connect(device);
+                } catch (IOException e) {
+                    final String msg = e.getMessage();
+                    ui.post(new Runnable() {
+                        public void run() {
+                            setStatus("Connect failed: " + msg, Color.RED);
+                            connectButton.setEnabled(true);
+                            connectButton.setText("Connect");
+                        }
+                    });
+                } catch (SecurityException se) {
+                    ui.post(new Runnable() {
+                        public void run() {
+                            setStatus("Permission denied while connecting", Color.RED);
+                            connectButton.setEnabled(true);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    public void onConnected(final int caps, final int speedNeg) {
+        ui.post(new Runnable() {
+            public void run() {
+                setStatus("Connected  (caps 0x" + Integer.toHexString(caps)
+                        + ", " + speedNeg + " baud)", Color.GREEN);
+                connectButton.setEnabled(true);
+                connectButton.setText("Disconnect");
+            }
+        });
+    }
+
+    public void onDisconnected(final String reason) {
+        ui.post(new Runnable() {
+            public void run() {
+                setStatus("Disconnected - " + reason, Color.LTGRAY);
+                connectButton.setEnabled(true);
+                connectButton.setText("Connect");
+            }
+        });
+    }
+
+    public void onLog(final String line) {
+        log(line);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* command plumbing                                                    */
+    /* ------------------------------------------------------------------ */
+
+    private interface Command {
+        void run(IqbotClient c) throws IOException;
+    }
+
+    /** Runs a robot command off the UI thread, reporting failures in the log. */
+    private void send(final String label, final Command cmd) {
+        if (!client.isConnected()) {
+            toast("Not connected");
+            return;
+        }
+        io.execute(new Runnable() {
+            public void run() {
+                try {
+                    cmd.run(client);
+                } catch (IOException e) {
+                    log(label + " failed: " + e.getMessage());
+                } catch (RuntimeException e) {
+                    log(label + " error: " + e);
+                }
+            }
+        });
+    }
+
+    private void log(final String s) {
+        ui.post(new Runnable() {
+            public void run() {
+                CharSequence old = logView.getText();
+                String next = s + "\n" + old;
+                if (next.length() > 4000) next = next.substring(0, 4000);
+                logView.setText(next);
+            }
+        });
+    }
+
+    private void setStatus(String s, int colour) {
+        statusView.setText(s);
+        statusView.setTextColor(colour);
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    private void showReadings(final String s) {
+        ui.post(new Runnable() {
+            public void run() { readingsView.setText(s); }
+        });
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* UI construction                                                     */
+    /* ------------------------------------------------------------------ */
+
+    private static final int PAD = 12;
+
+    /** Title bar: the app name with the robot alongside it. */
+    private void setupTitleBar() {
+        android.app.ActionBar ab = getActionBar();
+        if (ab == null) return;
+        float d = getResources().getDisplayMetrics().density;
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView name = new TextView(this);
+        name.setText(R.string.app_name);
+        name.setTextSize(20f);
+        name.setTextColor(Color.WHITE);
+        bar.addView(name);
+
+        android.widget.ImageView robot = new android.widget.ImageView(this);
+        robot.setImageResource(R.drawable.robot);
+        robot.setAdjustViewBounds(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, (int) (38 * d));
+        lp.leftMargin = (int) (14 * d);
+        bar.addView(robot, lp);
+
+        ab.setDisplayShowTitleEnabled(false);
+        ab.setDisplayShowCustomEnabled(true);
+        ab.setCustomView(bar);
+    }
+
+    private View buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(PAD, PAD, PAD, PAD);
+        scroll.addView(root);
+
+        /* --- connection --- */
+        statusView = new TextView(this);
+        statusView.setTextSize(15f);
+        statusView.setText("Starting up");
+        root.addView(statusView);
+
+        deviceSpinner = new Spinner(this);
+        root.addView(deviceSpinner);
+
+        LinearLayout connRow = row(root);
+        connectButton = button(connRow, "Connect", new Runnable() {
+            public void run() { toggleConnection(); }
+        });
+        button(connRow, "Refresh", new Runnable() {
+            public void run() { refreshDevices(); }
+        });
+
+        /* --- drive --- */
+        header(root, "Drive");
+
+        final Button speedButton = new Button(this);
+        speedButton.setText("Speed: SLOW");
+        speedButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                speed = (speed == Proto.SPEED_SLOW) ? Proto.SPEED_FAST : Proto.SPEED_SLOW;
+                speedButton.setText(speed == Proto.SPEED_FAST ? "Speed: FAST" : "Speed: SLOW");
+            }
+        });
+        root.addView(speedButton);
+
+        LinearLayout fwdRow = row(root);
+        holdButton(fwdRow, "^  Forward",
+                new Runnable() {
+                    public void run() {
+                        travellingForward = true;
+                        send("forward", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.drive(true, speed);
+                            }
+                        });
+                    }
+                },
+                new Runnable() { public void run() { sendStop(); } });
+
+        LinearLayout turnRow = row(root);
+        holdButton(turnRow, "<  Left",
+                new Runnable() {
+                    public void run() {
+                        send("soft left", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.curve(travellingForward, Proto.SOFT_LEFT);
+                            }
+                        });
+                    }
+                },
+                new Runnable() { public void run() { sendStop(); } });
+        holdButton(turnRow, "Right  >",
+                new Runnable() {
+                    public void run() {
+                        send("soft right", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.curve(travellingForward, Proto.SOFT_RIGHT);
+                            }
+                        });
+                    }
+                },
+                new Runnable() { public void run() { sendStop(); } });
+
+        LinearLayout hardRow = row(root);
+        holdButton(hardRow, "<< Hard L",
+                new Runnable() {
+                    public void run() {
+                        send("hard left", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.curve(travellingForward, Proto.HARD_LEFT);
+                            }
+                        });
+                    }
+                },
+                new Runnable() { public void run() { sendStop(); } });
+        holdButton(hardRow, "Hard R >>",
+                new Runnable() {
+                    public void run() {
+                        send("hard right", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.curve(travellingForward, Proto.HARD_RIGHT);
+                            }
+                        });
+                    }
+                },
+                new Runnable() { public void run() { sendStop(); } });
+
+        LinearLayout backRow = row(root);
+        holdButton(backRow, "v  Backward",
+                new Runnable() {
+                    public void run() {
+                        travellingForward = false;
+                        send("backward", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.drive(false, speed);
+                            }
+                        });
+                    }
+                },
+                new Runnable() { public void run() { sendStop(); } });
+
+        Button stopButton = new Button(this);
+        stopButton.setText("STOP");
+        stopButton.setTextSize(20f);
+        stopButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { sendStop(); }
+        });
+        root.addView(stopButton);
+
+        /* --- spins --- */
+        header(root, "Spin in place");
+        LinearLayout spinRow1 = row(root);
+        spinButton(spinRow1, "45 CCW", false, Proto.SPIN_45);
+        spinButton(spinRow1, "90 CCW", false, Proto.SPIN_90);
+        spinButton(spinRow1, "180 CCW", false, Proto.SPIN_180);
+        LinearLayout spinRow2 = row(root);
+        spinButton(spinRow2, "45 CW", true, Proto.SPIN_45);
+        spinButton(spinRow2, "90 CW", true, Proto.SPIN_90);
+        spinButton(spinRow2, "180 CW", true, Proto.SPIN_180);
+
+        /* --- head --- */
+        header(root, "Head");
+        final TextView headPos = new TextView(this);
+        headPos.setText(headLabel());
+        root.addView(headPos);
+
+        LinearLayout tiltRow = row(root);
+        button(tiltRow, "Tilt up", new Runnable() {
+            public void run() {
+                tiltPos = Math.min(Proto.HEAD_TILT_MAX, tiltPos + 1);
+                headPos.setText(headLabel());
+                final int p = tiltPos;
+                send("tilt up", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.headTilt(true, p); }
+                });
+            }
+        });
+        button(tiltRow, "Tilt down", new Runnable() {
+            public void run() {
+                tiltPos = Math.max(0, tiltPos - 1);
+                headPos.setText(headLabel());
+                final int p = tiltPos;
+                send("tilt down", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.headTilt(false, p); }
+                });
+            }
+        });
+
+        LinearLayout panRow = row(root);
+        button(panRow, "Pan left", new Runnable() {
+            public void run() {
+                panPos = Math.max(0, panPos - 1);
+                headPos.setText(headLabel());
+                final int p = panPos;
+                send("pan left", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.headPan(true, p); }
+                });
+            }
+        });
+        button(panRow, "Pan right", new Runnable() {
+            public void run() {
+                panPos = Math.min(Proto.HEAD_PAN_MAX, panPos + 1);
+                headPos.setText(headLabel());
+                final int p = panPos;
+                send("pan right", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.headPan(false, p); }
+                });
+            }
+        });
+
+        /* --- LEDs --- */
+        header(root, "Eyes and ears");
+        LinearLayout ledL = row(root);
+        cbLeftEar = check(ledL, "L ear");
+        cbLeftYellow = check(ledL, "L yel");
+        cbLeftRed = check(ledL, "L red");
+        cbLeftGreen = check(ledL, "L grn");
+        LinearLayout ledR = row(root);
+        cbRightEar = check(ledR, "R ear");
+        cbRightYellow = check(ledR, "R yel");
+        cbRightRed = check(ledR, "R red");
+        cbRightGreen = check(ledR, "R grn");
+
+        LinearLayout ledAct = row(root);
+        button(ledAct, "On", new Runnable() {
+            public void run() {
+                final int m = ledMask();
+                send("led on", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.ledOn(m); }
+                });
+            }
+        });
+        button(ledAct, "Off", new Runnable() {
+            public void run() {
+                final int m = ledMask();
+                send("led off", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.ledOff(m); }
+                });
+            }
+        });
+        button(ledAct, "Blink", new Runnable() {
+            public void run() {
+                final int m = ledMask();
+                send("led blink", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.ledBlink(m); }
+                });
+            }
+        });
+
+        /* --- voice --- */
+        header(root, "Voice");
+        phraseInput = new EditText(this);
+        phraseInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        phraseInput.setHint("phrase number (0-255)");
+        root.addView(phraseInput);
+
+        LinearLayout voiceRow = row(root);
+        button(voiceRow, "Say phrase", new Runnable() {
+            public void run() {
+                final int n = parseInt(phraseInput.getText().toString(), -1);
+                if (n < 0 || n > 255) { toast("Enter 0-255"); return; }
+                send("phrase", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.sayPhrase(n); }
+                });
+            }
+        });
+        button(voiceRow, "Speak temp", new Runnable() {
+            public void run() {
+                send("speak temperature", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.speakTemperature(); }
+                });
+            }
+        });
+
+        TextView voiceNote = new TextView(this);
+        voiceNote.setText("Register 3/1 is one id space: say a number = number + 1, "
+                + "speak a phrase = phrase index + 66, play a sound = sound index + 206. "
+                + "The buttons below add the offset; the field above is the raw value.");
+        voiceNote.setTextSize(11f);
+        voiceNote.setTextColor(Color.GRAY);
+        root.addView(voiceNote);
+
+        LinearLayout voiceRow2 = row(root);
+        offsetSay(voiceRow2, "Say number", 1, 64);
+        offsetSay(voiceRow2, "Phrase idx", 66, 139);
+        offsetSay(voiceRow2, "Sound idx", 206, 49);
+
+        final TextView slotLabel = new TextView(this);
+        slotLabel.setText("Message slot: 1 of " + Proto.MAX_MESSAGE);
+        root.addView(slotLabel);
+        SeekBar slotBar = new SeekBar(this);
+        slotBar.setMax(Proto.MAX_MESSAGE);
+        slotBar.setProgress(1);
+        slotBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                messageSlot = Math.max(1, v);
+                slotLabel.setText("Message slot: " + messageSlot + " of " + Proto.MAX_MESSAGE);
+            }
+            public void onStartTrackingTouch(SeekBar sb) { }
+            public void onStopTrackingTouch(SeekBar sb) { }
+        });
+        root.addView(slotBar);
+
+        LinearLayout msgRow = row(root);
+        msgButton(msgRow, "Play", Proto.MSG_PLAY);
+        msgButton(msgRow, "Record", Proto.MSG_RECORD);
+        msgButton(msgRow, "Delete", Proto.MSG_DELETE);
+        msgButton(msgRow, "Stop", Proto.MSG_STOP);
+
+        buildArmsSection(root);
+
+        buildVideoSection(root);
+
+        /* --- readings --- */
+        header(root, "Status");
+        readingsView = new TextView(this);
+        readingsView.setText("No readings yet");
+        root.addView(readingsView);
+        LinearLayout readRow = row(root);
+        button(readRow, "Read batteries", new Runnable() {
+            public void run() { readBatteries(); }
+        });
+        button(readRow, "Read temp", new Runnable() {
+            public void run() { readTemperature(); }
+        });
+
+        /* --- log --- */
+        buildSensorsSection(root);
+
+        buildPokeSection(root);
+
+        header(root, "Protocol log");
+        logView = new TextView(this);
+        logView.setTextSize(11f);
+        logView.setTextColor(Color.LTGRAY);
+        root.addView(logView);
+
+        return scroll;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* actions                                                             */
+    /* ------------------------------------------------------------------ */
+
+    private void sendStop() {
+        send("stop", new Command() {
+            public void run(IqbotClient c) throws IOException { c.stop(); }
+        });
+    }
+
+    private void readBatteries() {
+        send("battery", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                int[] b = c.readBatteries();
+                if (b == null) {
+                    showReadings("Battery read failed");
+                    return;
+                }
+                int logic = Proto.batteryPercent(b[0], Proto.BATT_LOGIC_MIN, Proto.BATT_LOGIC_MAX);
+                int motors = Proto.batteryPercent(b[1], Proto.BATT_MOTORS_MIN, Proto.BATT_MOTORS_MAX);
+                showReadings("Logic battery: " + b[0] + " raw (" + logic + "%)"
+                        + "\nMotor battery: " + b[1] + " raw (" + motors + "%)");
+            }
+        });
+    }
+
+    private void readTemperature() {
+        send("temperature", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                Integer t = c.readTemperature();
+                showReadings(t == null ? "Temperature read failed"
+                        : "Arm temperature: " + t + " raw");
+            }
+        });
+    }
+
+    private int ledMask() {
+        int m = 0;
+        if (cbLeftEar.isChecked())      m |= Proto.LED_LEFT_EAR;
+        if (cbLeftYellow.isChecked())   m |= Proto.LED_LEFT_EYE_YELLOW;
+        if (cbLeftRed.isChecked())      m |= Proto.LED_LEFT_EYE_RED;
+        if (cbLeftGreen.isChecked())    m |= Proto.LED_LEFT_EYE_GREEN;
+        if (cbRightEar.isChecked())     m |= Proto.LED_RIGHT_EAR;
+        if (cbRightYellow.isChecked())  m |= Proto.LED_RIGHT_EYE_YELLOW;
+        if (cbRightRed.isChecked())     m |= Proto.LED_RIGHT_EYE_RED;
+        if (cbRightGreen.isChecked())   m |= Proto.LED_RIGHT_EYE_GREEN;
+        return m;
+    }
+
+    private String headLabel() {
+        return "Pan " + panPos + "/" + Proto.HEAD_PAN_MAX
+                + "   Tilt " + tiltPos + "/" + Proto.HEAD_TILT_MAX;
+    }
+
+    private static int parseInt(String s, int fallback) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (RuntimeException e) {
+            return fallback;
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* small view helpers                                                  */
+    /* ------------------------------------------------------------------ */
+
+    private LinearLayout row(LinearLayout parent) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        parent.addView(r, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return r;
+    }
+
+    private void header(LinearLayout parent, String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(17f);
+        t.setPadding(0, PAD * 2, 0, PAD / 2);
+        parent.addView(t);
+    }
+
+    private Button button(LinearLayout parent, String text, final Runnable action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { action.run(); }
+        });
+        parent.addView(b, equalWeight());
+        return b;
+    }
+
+    /** Press to start, release to stop - mirrors keyPressed / keyReleased. */
+    private Button holdButton(LinearLayout parent, String text,
+                              final Runnable onPress, final Runnable onRelease) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        v.setPressed(true);
+                        onPress.run();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        v.setPressed(false);
+                        onRelease.run();
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+        parent.addView(b, equalWeight());
+        return b;
+    }
+
+    private void spinButton(LinearLayout parent, String text,
+                            final boolean clockwise, final int value) {
+        button(parent, text, new Runnable() {
+            public void run() {
+                send("spin", new Command() {
+                    public void run(IqbotClient c) throws IOException {
+                        c.spin(clockwise, value);
+                    }
+                });
+            }
+        });
+    }
+
+    private void msgButton(LinearLayout parent, String text, final int action) {
+        button(parent, text, new Runnable() {
+            public void run() {
+                final int slot = messageSlot;
+                send("message", new Command() {
+                    public void run(IqbotClient c) throws IOException {
+                        c.message(action, slot);
+                    }
+                });
+            }
+        });
+    }
+
+    private CheckBox check(LinearLayout parent, String text) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText(text);
+        cb.setTextSize(11f);
+        parent.addView(cb, equalWeight());
+        return cb;
+    }
+
+    private static LinearLayout.LayoutParams equalWeight() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        return p;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* video                                                               */
+    /* ------------------------------------------------------------------ */
+
+    private android.widget.ImageView videoView;
+    private TextView videoStatus;
+    private EditText videoFmtInput;
+    private EditText videoFpsInput;
+    private EditText videoWidthInput;
+    private android.graphics.Bitmap videoBitmap;
+    private long lastFrameLog;
+
+    private View buildVideoSection(LinearLayout root) {
+        header(root, "Camera");
+
+        videoStatus = new TextView(this);
+        videoStatus.setText("idle");
+        root.addView(videoStatus);
+
+        videoView = new android.widget.ImageView(this);
+        videoView.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        videoView.setBackgroundColor(Color.BLACK);
+        LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 480);
+        root.addView(videoView, vp);
+
+        LinearLayout presets = row(root);
+        // The robot clamps any requested width above 160 down to 160x120,
+        // so 160x120 is the camera's hardware maximum. Asking for more just
+        // returns the same picture.
+        presetButton(presets, "Low\n80x60", 80, 10);
+        presetButton(presets, "Normal\n120x90", 120, 10);
+        presetButton(presets, "Max\n160x120", 160, 10);
+
+        TextView advNote = new TextView(this);
+        advNote.setText("Advanced: width (multiple of 8, max 160), format, fps");
+        advNote.setTextSize(11f);
+        advNote.setTextColor(Color.GRAY);
+        root.addView(advNote);
+
+        LinearLayout cfg = row(root);
+        videoWidthInput = numberField(cfg, "width", "80");
+        videoFmtInput = numberField(cfg, "fmt", "0");
+        videoFpsInput = numberField(cfg, "fps", "10");
+
+        LinearLayout vrow = row(root);
+        button(vrow, "Start video", new Runnable() {
+            public void run() { startVideo(); }
+        });
+        button(vrow, "Stop video", new Runnable() {
+            public void run() {
+                send("stop video", new Command() {
+                    public void run(IqbotClient c) throws IOException { c.stopVideo(); }
+                });
+            }
+        });
+        return root;
+    }
+
+    private EditText numberField(LinearLayout parent, String hint, String value) {
+        EditText e = new EditText(this);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER);
+        e.setHint(hint);
+        e.setText(value);
+        e.setTextSize(13f);
+        parent.addView(e, equalWeight());
+        return e;
+    }
+
+    /** Applies a quality preset and (re)starts the stream. */
+    private void presetButton(LinearLayout parent, String label,
+                              final int width, final int fps) {
+        button(parent, label, new Runnable() {
+            public void run() {
+                videoWidthInput.setText(String.valueOf(width));
+                videoFpsInput.setText(String.valueOf(fps));
+                resetFps();
+                startVideo();
+            }
+        });
+    }
+
+    private void resetFps() {
+        fpsWindowStart = 0;
+        fpsCount = 0;
+        measuredFps = 0;
+    }
+
+    private long fpsWindowStart;
+    private int fpsCount;
+    private double measuredFps;
+
+    private void startVideo() {
+        final int w = parseInt(videoWidthInput.getText().toString(), 80);
+        final int fmt = parseInt(videoFmtInput.getText().toString(), 0);
+        final int fps = parseInt(videoFpsInput.getText().toString(), 10);
+        if ((w & 7) != 0) { toast("Width must be a multiple of 8"); return; }
+        send("start video", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                c.startVideo(w, 16, fmt, fps);
+            }
+        });
+    }
+
+    public void onVideoState(final String state) {
+        ui.post(new Runnable() {
+            public void run() { videoStatus.setText(state); }
+        });
+    }
+
+    public void onFrame(int[] argb, final int w, final int h) {
+        // argb is reused by the client, so hand the UI thread its own copy.
+        final int[] copy = new int[w * h];
+        System.arraycopy(argb, 0, copy, 0, Math.min(argb.length, copy.length));
+        final long n = client.getFramesSeen();
+        ui.post(new Runnable() {
+            public void run() {
+                if (videoBitmap == null
+                        || videoBitmap.getWidth() != w
+                        || videoBitmap.getHeight() != h) {
+                    videoBitmap = android.graphics.Bitmap.createBitmap(
+                            w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                }
+                videoBitmap.setPixels(copy, 0, w, 0, 0, w, h);
+                videoView.setImageBitmap(videoBitmap);
+                long now = System.currentTimeMillis();
+                fpsCount++;
+                if (fpsWindowStart == 0) fpsWindowStart = now;
+                long span = now - fpsWindowStart;
+                if (span >= 6000) {
+                    measuredFps = fpsCount * 1000.0 / span;
+                    fpsCount = 0;
+                    fpsWindowStart = now;
+                }
+                String rate = measuredFps > 0
+                        ? ("  " + (Math.round(measuredFps * 10) / 10.0) + " fps")
+                        : "";
+                videoStatus.setText("streaming " + w + "x" + h + "  frame " + n + rate);
+            }
+        });
+        long now = System.currentTimeMillis();
+        if (now - lastFrameLog > 2000) {
+            lastFrameLog = now;
+            log("frame " + n + " (" + w + "x" + h + ")");
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* arms, tools, chassis lights, hip                                    */
+    /* ------------------------------------------------------------------ */
+
+    private static final int ARM_UP = 2;
+    private static final int ARM_STOP = 0;
+    private static final int ARM_DOWN = 4;
+    private static final int HIP_STAND = 4;
+    private static final int HIP_SIT = 8;
+
+    /**
+     * Arms and body, mapped from the key table in the original Dutch manual:
+     *   1 / 4 / 7   left arm up / stop / down
+     *   3 / 6 / 9   right arm up / stop / down
+     *   2 / 8       robot stands / sits  (BASE.HIP)
+     *   5           toggle position lights
+     *   long press  toggle left / right tool
+     *
+     * The arm registers carry motion commands, not positions - only 2 (up),
+     * 0 (stop) and 4 (down) mean anything, which is why a slider could not
+     * work. ARMS.LIGHTS drives the chassis position lights by the wheels,
+     * not anything on the arms; the original source calls it chassisLights.
+     */
+    private void buildArmsSection(LinearLayout root) {
+        header(root, "Arms and body");
+
+        subLabel(root, "Left arm (hold to move)");
+        LinearLayout la = row(root);
+        armHold(la, "Up", Proto.ARMS_LEFT, ARM_UP);
+        armHold(la, "Down", Proto.ARMS_LEFT, ARM_DOWN);
+
+        subLabel(root, "Right arm (hold to move)");
+        LinearLayout ra = row(root);
+        armHold(ra, "Up", Proto.ARMS_RIGHT, ARM_UP);
+        armHold(ra, "Down", Proto.ARMS_RIGHT, ARM_DOWN);
+
+        subLabel(root, "Body");
+        LinearLayout body = row(root);
+        regButton(body, "Stand up", Proto.MOD_BASE, Proto.BASE_HIP, HIP_STAND);
+        regButton(body, "Sit down", Proto.MOD_BASE, Proto.BASE_HIP, HIP_SIT);
+
+        subLabel(root, "Chassis motor (2/9 bit 4)");
+        LinearLayout cm = row(root);
+        regButton(cm, "Motor on", Proto.MOD_BASE, Proto.BASE_HIP, CHASSIS_MOTOR);
+        regButton(cm, "Motor off", Proto.MOD_BASE, Proto.BASE_HIP, 0);
+
+        subLabel(root, "Navigation lights (wheels)");
+        LinearLayout lights = row(root);
+        regButton(lights, "Lights on", Proto.MOD_ARMS, Proto.ARMS_LIGHTS, NAV_LIGHTS_ON);
+        regButton(lights, "Lights off", Proto.MOD_ARMS, Proto.ARMS_LIGHTS, NAV_LIGHTS_OFF);
+
+        subLabel(root, "Tool power (left socket = your light)");
+        LinearLayout tools = row(root);
+        regButton(tools, "L tool on", Proto.MOD_ARMS, ARMS_LEFT_TOOL_POWER, 255);
+        regButton(tools, "L tool off", Proto.MOD_ARMS, ARMS_LEFT_TOOL_POWER, 0);
+        LinearLayout tools2 = row(root);
+        regButton(tools2, "R tool on", Proto.MOD_ARMS, ARMS_RIGHT_TOOL_POWER, 255);
+        regButton(tools2, "R tool off", Proto.MOD_ARMS, ARMS_RIGHT_TOOL_POWER, 0);
+    }
+
+    /** Chassis motor enable, bit 4 of 2/9; the low nibble is the direction. */
+    private static final int CHASSIS_MOTOR = 16;
+    /** 4/3 takes 1 = on and 2 = off, not 255/0. */
+    private static final int NAV_LIGHTS_ON = 1;
+    private static final int NAV_LIGHTS_OFF = 2;
+    /** Tool power: 4/11 and 4/12, 255 = on, 0 = off. Not 4/9 and 4/10. */
+    private static final int ARMS_LEFT_TOOL_POWER = 11;
+    private static final int ARMS_RIGHT_TOOL_POWER = 12;
+
+    private final int[] leftToolState = { 0 };
+    private final int[] rightToolState = { 0 };
+
+    /**
+     * Tools are a stored toggle in the original: leftTool[0] ^= 255, then the
+     * new value is written. Always sending 255 could switch a tool on but
+     * never off. The button shows what the app last sent, so if the robot
+     * drops the tool by itself the two can be re-synced with another press.
+     */
+    private void toolToggle(LinearLayout parent, final String name,
+                            final int reg, final int[] state) {
+        final Button b = new Button(this);
+        b.setText(name + ": off");
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final int next = state[0] ^ 255;
+                send(name, new Command() {
+                    public void run(IqbotClient c) throws IOException {
+                        c.writeRegister(Proto.MOD_ARMS, reg, next);
+                    }
+                });
+                state[0] = next;
+                b.setText(name + ": " + (next != 0 ? "ON" : "off"));
+            }
+        });
+        parent.addView(b, equalWeight());
+    }
+
+    /**
+     * Press to move, release to stop - the arm registers are motion commands,
+     * so holding simply means "send move now, send stop on release". The
+     * explicit Stop button stays as a safety net in case a release event is
+     * ever missed (for example if the finger slides off the button).
+     */
+    private void armHold(LinearLayout parent, String label,
+                         final int reg, final int moveValue) {
+        holdButton(parent, label,
+                new Runnable() {
+                    public void run() {
+                        send("arm move", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.writeRegister(Proto.MOD_ARMS, reg, moveValue);
+                            }
+                        });
+                    }
+                },
+                new Runnable() {
+                    public void run() {
+                        send("arm stop", new Command() {
+                            public void run(IqbotClient c) throws IOException {
+                                c.writeRegister(Proto.MOD_ARMS, reg, ARM_STOP);
+                            }
+                        });
+                    }
+                });
+    }
+
+    private void subLabel(LinearLayout parent, String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(13f);
+        t.setPadding(0, PAD, 0, 0);
+        parent.addView(t);
+    }
+    /** A button that writes one fixed value to one register. */
+    private void regButton(LinearLayout parent, final String label,
+                           final int module, final int reg, final int value) {
+        button(parent, label, new Runnable() {
+            public void run() {
+                send(label, new Command() {
+                    public void run(IqbotClient c) throws IOException {
+                        c.writeRegister(module, reg, value);
+                    }
+                });
+            }
+        });
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* register explorer                                                   */
+    /* ------------------------------------------------------------------ */
+
+    private EditText pokeModule, pokeReg, pokeValue;
+    private TextView pokeResult;
+
+    /**
+     * Write or read any register directly. The robot acknowledges every write
+     * it accepts, so this is the quickest way to map the values the original
+     * software never used: tool drive levels, voice phrase numbers, the arm
+     * module's analog inputs and GPIO direction register.
+     */
+    private void buildPokeSection(LinearLayout root) {
+        header(root, "Register explorer");
+
+        TextView note = new TextView(this);
+        note.setText("module 1=head  2=base  3=voice/motherboard  4=arms"
+                + "\nreg 0-31, value 0-255. Careful: motors respond too.");
+        note.setTextSize(11f);
+        note.setTextColor(Color.GRAY);
+        root.addView(note);
+
+        LinearLayout f = row(root);
+        pokeModule = numberField(f, "module", "4");
+        pokeReg = numberField(f, "reg", "10");
+        pokeValue = numberField(f, "value", "255");
+
+        LinearLayout quick = row(root);
+        int[] presetValues = { 1, 15, 64, 128, 255 };
+        for (int i = 0; i < presetValues.length; i++) {
+            final int v = presetValues[i];
+            button(quick, String.valueOf(v), new Runnable() {
+                public void run() {
+                    pokeValue.setText(String.valueOf(v));
+                    pokeWrite();
+                }
+            });
+        }
+
+        LinearLayout act = row(root);
+        button(act, "Write", new Runnable() {
+            public void run() { pokeWrite(); }
+        });
+        button(act, "Read 1", new Runnable() {
+            public void run() { pokeRead(1); }
+        });
+        button(act, "Read 2", new Runnable() {
+            public void run() { pokeRead(2); }
+        });
+        button(act, "Read 3", new Runnable() {
+            public void run() { pokeRead(3); }
+        });
+
+        pokeResult = new TextView(this);
+        pokeResult.setText("-");
+        pokeResult.setTextSize(13f);
+        root.addView(pokeResult);
+    }
+
+    private void pokeWrite() {
+        final int m = parseInt(pokeModule.getText().toString(), -1);
+        final int r = parseInt(pokeReg.getText().toString(), -1);
+        final int v = parseInt(pokeValue.getText().toString(), -1);
+        if (m < 0 || m > 7 || r < 0 || r > 31 || v < 0 || v > 255) {
+            toast("module 0-7, reg 0-31, value 0-255");
+            return;
+        }
+        send("poke write", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                boolean ok = c.writeRegister(m, r, v);
+                setPokeResult("write  " + m + "/" + r + " = " + v
+                        + (ok ? "   -> ok" : "   -> refused"));
+            }
+        });
+    }
+
+    private void pokeRead(final int count) {
+        final int m = parseInt(pokeModule.getText().toString(), -1);
+        final int r = parseInt(pokeReg.getText().toString(), -1);
+        if (m < 0 || m > 7 || r < 0 || r > 31) {
+            toast("module 0-7, reg 0-31");
+            return;
+        }
+        send("poke read", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                int[] d = c.readRegister(m, r, count);
+                if (d == null) {
+                    setPokeResult("read   " + m + "/" + r + "   -> failed");
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                sb.append("read   ").append(m).append('/').append(r).append("   ->");
+                for (int i = 0; i < d.length; i++) {
+                    sb.append(' ').append(d[i]);
+                }
+                setPokeResult(sb.toString());
+            }
+        });
+    }
+
+    private void setPokeResult(final String s) {
+        ui.post(new Runnable() {
+            public void run() { pokeResult.setText(s); }
+        });
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* sonar, behaviours, arm light                                        */
+    /* ------------------------------------------------------------------ */
+
+    /** module, register, bit - from the Behaviors table in the original jar. */
+    private static final int[][] BEHAVIOURS = {
+        { Proto.MOD_HEAD,  Proto.HEAD_BASIC_BEHAVIOR,  128 },
+        { Proto.MOD_HEAD,  Proto.HEAD_BASIC_BEHAVIOR,  1   },
+        { Proto.MOD_VOICE, Proto.VOICE_BASIC_BEHAVIOR, 128 },
+        { Proto.MOD_VOICE, Proto.VOICE_BASIC_BEHAVIOR, 64  },
+        { Proto.MOD_VOICE, Proto.VOICE_BASIC_BEHAVIOR, 32  },
+        { Proto.MOD_VOICE, Proto.VOICE_BASIC_BEHAVIOR, 16  },
+        { Proto.MOD_VOICE, Proto.VOICE_BASIC_BEHAVIOR, 2   },
+        { Proto.MOD_VOICE, Proto.VOICE_BASIC_BEHAVIOR, 1   },
+    };
+    private static final String[] BEHAVIOUR_NAMES = {
+        "Sound follower", "Touch action",
+        "Listen for whistle / clap  (kept at power off)",
+        "Voice password  (kept at power off)",
+        "Sound output", "Voice recognition", "Send command", "Ears enabled"
+    };
+
+    private TextView sonarView;
+    private TextView baseBehaviourView;
+    private CheckBox[] behaviourBoxes;
+
+    private void buildSensorsSection(LinearLayout root) {
+        header(root, "Sonar");
+        sonarView = new TextView(this);
+        sonarView.setText("not read yet");
+        root.addView(sonarView);
+        LinearLayout sr = row(root);
+        button(sr, "Read sonar", new Runnable() {
+            public void run() { readSonar(); }
+        });
+
+        header(root, "Sonar power and obstacle avoidance");
+        TextView lightNote = new TextView(this);
+        lightNote.setText("Register 2/5: bit 1 powers the sonar, bit 0 enables "
+                + "avoidance. Avoidance does nothing while the sonar is unpowered, "
+                + "and the readings above stay flat.");
+        lightNote.setTextSize(11f);
+        lightNote.setTextColor(Color.GRAY);
+        root.addView(lightNote);
+        cbSonarPower = baseBitBox(root, "Sonar power", SONAR_POWER_BIT);
+        cbAvoidance = baseBitBox(root, "Obstacle avoidance", AVOIDANCE_BIT);
+        LinearLayout sb2 = row(root);
+        button(sb2, "Read sonar settings", new Runnable() {
+            public void run() { readBaseBehaviour(); }
+        });
+
+        header(root, "Behaviours");
+        behaviourBoxes = new CheckBox[BEHAVIOURS.length];
+        for (int i = 0; i < BEHAVIOURS.length; i++) {
+            final int idx = i;
+            final CheckBox cb = new CheckBox(this);
+            cb.setText(BEHAVIOUR_NAMES[i]);
+            cb.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { setBehaviour(idx, cb.isChecked()); }
+            });
+            behaviourBoxes[i] = cb;
+            root.addView(cb);
+        }
+        LinearLayout br = row(root);
+        button(br, "Read behaviours", new Runnable() {
+            public void run() { readBehaviours(); }
+        });
+
+        header(root, "Base behaviour byte (2/5)");
+        TextView bbNote = new TextView(this);
+        bbNote.setText("Bit 0 is avoidance, bit 1 is sonar power - both above. "
+                + "The other six are still unknown: flip one at a time to see.");
+        bbNote.setTextSize(11f);
+        bbNote.setTextColor(Color.GRAY);
+        root.addView(bbNote);
+        baseBehaviourView = new TextView(this);
+        baseBehaviourView.setText("not read yet");
+        root.addView(baseBehaviourView);
+        LinearLayout r1 = row(root);
+        for (int i = 0; i < 4; i++) bitButton(r1, i);
+        LinearLayout r2 = row(root);
+        for (int i = 4; i < 8; i++) bitButton(r2, i);
+        LinearLayout r3 = row(root);
+        button(r3, "Read base behaviour", new Runnable() {
+            public void run() { readBaseBehaviour(); }
+        });
+    }
+
+    /** Bits of BASE.BASIC_BEHAVIOR (2/5), as Tim's PC remote drives them. */
+    private static final int AVOIDANCE_BIT = 1;
+    private static final int SONAR_POWER_BIT = 2;
+
+    private CheckBox cbSonarPower, cbAvoidance;
+
+    /**
+     * A checkbox over one bit of 2/5. The robot keeps the whole byte, so each
+     * change is a read, one bit changed, and a write back - the same thing the
+     * PC remote does with its own cached copy, but without assuming the cache
+     * is still right after the robot has been power-cycled.
+     */
+    private CheckBox baseBitBox(LinearLayout parent, final String label, final int bitValue) {
+        final CheckBox cb = new CheckBox(this);
+        cb.setText(label);
+        cb.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final boolean on = cb.isChecked();
+                send(label, new Command() {
+                    public void run(IqbotClient c) throws IOException {
+                        int[] r = c.readRegister(Proto.MOD_BASE, Proto.BASE_BASIC_BEHAVIOR, 1);
+                        int cur = (r == null) ? 0 : r[0];
+                        int next = (on ? (cur | bitValue) : (cur & ~bitValue)) & 0xFF;
+                        c.writeRegister(Proto.MOD_BASE, Proto.BASE_BASIC_BEHAVIOR, next);
+                        setBaseBehaviour(next, label + (on ? " on" : " off"));
+                    }
+                });
+            }
+        });
+        parent.addView(cb);
+        return cb;
+    }
+
+    /**
+     * Register 3/1 is one id space: numbers start at 1, phrases at 66, sounds
+     * at 206. The field holds an index within one of those ranges and this
+     * adds the offset for the range the button belongs to.
+     */
+    private void offsetSay(LinearLayout parent, final String label,
+                           final int offset, final int maxIndex) {
+        button(parent, label, new Runnable() {
+            public void run() {
+                int idx = parseInt(phraseInput.getText().toString(), -1);
+                if (idx < 0 || idx > maxIndex) {
+                    toast(label + ": enter 0-" + maxIndex);
+                    return;
+                }
+                final int value = idx + offset;
+                send(label, new Command() {
+                    public void run(IqbotClient c) throws IOException { c.sayPhrase(value); }
+                });
+            }
+        });
+    }
+
+    private void readSonar() {
+        send("sonar", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                int[] l = c.readRegister(Proto.MOD_BASE, Proto.BASE_ULTRASOUND1, 1);
+                int[] m = c.readRegister(Proto.MOD_BASE, Proto.BASE_ULTRASOUND2, 1);
+                int[] r = c.readRegister(Proto.MOD_BASE, Proto.BASE_ULTRASOUND3, 1);
+                setSonar("left "   + (l == null ? "-" : String.valueOf(l[0]))
+                       + "   centre " + (m == null ? "-" : String.valueOf(m[0]))
+                       + "   right "  + (r == null ? "-" : String.valueOf(r[0])));
+            }
+        });
+    }
+
+    private void setSonar(final String s) {
+        ui.post(new Runnable() {
+            public void run() { sonarView.setText(s); }
+        });
+    }
+
+    private void readBehaviours() {
+        send("behaviours", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                for (int i = 0; i < BEHAVIOURS.length; i++) {
+                    int[] v = c.readRegister(BEHAVIOURS[i][0], BEHAVIOURS[i][1], 1);
+                    if (v == null) continue;
+                    final int idx = i;
+                    final boolean on = (v[0] & BEHAVIOURS[i][2]) != 0;
+                    ui.post(new Runnable() {
+                        public void run() { behaviourBoxes[idx].setChecked(on); }
+                    });
+                }
+            }
+        });
+    }
+
+    /** Read-modify-write of one bit, exactly as Behaviors.set did. */
+    private void setBehaviour(final int idx, final boolean on) {
+        send(BEHAVIOUR_NAMES[idx], new Command() {
+            public void run(IqbotClient c) throws IOException {
+                int mod = BEHAVIOURS[idx][0], reg = BEHAVIOURS[idx][1], bit = BEHAVIOURS[idx][2];
+                int[] v = c.readRegister(mod, reg, 1);
+                int cur = (v == null) ? 0 : v[0];
+                int next = on ? (cur | bit) : (cur & ~bit);
+                c.writeRegister(mod, reg, next & 0xFF);
+            }
+        });
+    }
+
+    private void bitButton(LinearLayout parent, final int bit) {
+        button(parent, "bit " + bit, new Runnable() {
+            public void run() {
+                send("base behaviour bit " + bit, new Command() {
+                    public void run(IqbotClient c) throws IOException {
+                        int[] v = c.readRegister(Proto.MOD_BASE, Proto.BASE_BASIC_BEHAVIOR, 1);
+                        int cur = (v == null) ? 0 : v[0];
+                        int next = cur ^ (1 << bit);
+                        c.writeRegister(Proto.MOD_BASE, Proto.BASE_BASIC_BEHAVIOR, next & 0xFF);
+                        setBaseBehaviour(next & 0xFF, "flipped bit " + bit);
+                    }
+                });
+            }
+        });
+    }
+
+    private void readBaseBehaviour() {
+        send("base behaviour", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                int[] v = c.readRegister(Proto.MOD_BASE, Proto.BASE_BASIC_BEHAVIOR, 1);
+                if (v == null) { setBaseBehaviour(-1, "read failed"); return; }
+                setBaseBehaviour(v[0], "read");
+            }
+        });
+    }
+
+    private void setBaseBehaviour(final int value, final String what) {
+        ui.post(new Runnable() {
+            public void run() {
+                if (value < 0) { baseBehaviourView.setText(what); return; }
+                StringBuilder b = new StringBuilder();
+                for (int i = 7; i >= 0; i--) b.append(((value >> i) & 1));
+                baseBehaviourView.setText(what + ":  " + value + "   bits " + b);
+                if (cbSonarPower != null) cbSonarPower.setChecked((value & SONAR_POWER_BIT) != 0);
+                if (cbAvoidance != null) cbAvoidance.setChecked((value & AVOIDANCE_BIT) != 0);
+            }
+        });
+    }
+}
