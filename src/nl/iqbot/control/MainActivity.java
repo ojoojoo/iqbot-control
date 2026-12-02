@@ -1058,9 +1058,6 @@ public class MainActivity extends Activity
     /* register explorer                                                   */
     /* ------------------------------------------------------------------ */
 
-    private EditText pokeModule, pokeReg, pokeValue;
-    private TextView pokeResult;
-
     /**
      * Write or read any register directly. The robot acknowledges every write
      * it accepts, so this is the quickest way to map the values the original
@@ -1094,7 +1091,6 @@ public class MainActivity extends Activity
     };
 
     private TextView sonarView;
-    private TextView baseBehaviourView;
     private CheckBox[] behaviourBoxes;
 
     private void buildSensorsSection(LinearLayout root) {
@@ -1242,10 +1238,10 @@ public class MainActivity extends Activity
     private void setBaseBehaviour(final int value, final String what) {
         ui.post(new Runnable() {
             public void run() {
-                if (value < 0) { baseBehaviourView.setText(what); return; }
+                if (value < 0) { log(what); return; }
                 StringBuilder b = new StringBuilder();
                 for (int i = 7; i >= 0; i--) b.append(((value >> i) & 1));
-                baseBehaviourView.setText(what + ":  " + value + "   bits " + b);
+                log(what + ":  2/5 = " + value + "   bits " + b);
                 if (cbSonarPower != null) cbSonarPower.setChecked((value & SONAR_POWER_BIT) != 0);
                 if (cbAvoidance != null) cbAvoidance.setChecked((value & AVOIDANCE_BIT) != 0);
             }
