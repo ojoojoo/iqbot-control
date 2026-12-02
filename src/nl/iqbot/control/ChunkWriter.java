@@ -72,6 +72,17 @@ public class ChunkWriter {
         o.flush();
     }
 
+    /** [44][token][size low][size high] - asks for up to size bytes. */
+    public synchronized void sendFileRead(int token, int size) throws IOException {
+        if (size < 1 || size > 0xFFFF) throw new IOException("bad read size " + size);
+        OutputStream o = out();
+        o.write(Proto.FILE_READ);
+        o.write(token & 0xFF);
+        o.write(size & 0xFF);
+        o.write((size >> 8) & 0xFF);
+        o.flush();
+    }
+
     /** [46][token] - asks for the next entry of an open directory. */
     public synchronized void sendDirNext(int token) throws IOException {
         OutputStream o = out();

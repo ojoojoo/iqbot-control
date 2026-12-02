@@ -20,10 +20,16 @@ The Android app can do this itself, under **Programs on the robot**:
 **List programs** shows what the robot has, and **Upload** writes the
 bundled patrol program into the slot you name.
 
-Upload reads the robot's own directory first and gives up if that slot is
-already taken, so an existing program cannot be replaced or truncated, and
-the app has no delete command at all. To remove something you need the PC
-remote's file explorer - deliberately.
+**Upload** refuses a slot that is already taken. **Replace** overwrites one
+deliberately, **Clear** empties one, and **Backup** and **Restore** copy a
+slot to and from the phone, under
+`Android/data/nl.iqbot.control/files/backups`.
+
+Replace, Restore and Clear each copy the slot to the phone before touching
+it and stop if that copy fails, and each needs two taps. Clear empties the
+file rather than removing it, because the protocol has no delete: the name
+stays in the directory at zero bytes, and the compiled binary is emptied
+too so a stale one cannot still be run.
 
 ## Running it
 

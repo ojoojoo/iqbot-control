@@ -51,6 +51,9 @@ public class ChunkReader {
          */
         void onDirEntry(int flag, int type, String name);
 
+        /** Payload of a read. An empty array means end of file. */
+        void onFileData(int token, byte[] data);
+
         void onUnknownChunk(int id);
     }
 
@@ -228,12 +231,16 @@ public class ChunkReader {
                 return true;
             }
 
-            case Proto.FILE_DATA:
-                // Only arrives in answer to a FILE_READ, which this client
-                // never sends. Its length is not knowable from the header, so
-                // reading on would desynchronise the stream for good.
-                if (l != null) l.onUnknownChunk(id);
-                return false;
+            case Proto.FILE_DATA: {
+                // [45][token][length low][length high] then that many bytes.
+                if (!readBytes(buf3)) return false;
+                int token = unsigned(buf3[0]);
+                int len = unsigned(buf3[1]) | (unsigned(buf3[2]) << 8);
+                byte[] data = new byte[len];
+                if (len > 0 && !readBytes(data)) return false;
+                if (l != null) l.onFileData(token, data);
+                return true;
+            }
 
             default:
                 if (l != null) l.onUnknownChunk(id);

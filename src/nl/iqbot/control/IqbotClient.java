@@ -890,18 +890,30 @@ public class IqbotClient implements ChunkReader.Listener {
      * success, or a sentence explaining why nothing was written.
      */
     public String uploadProgram(int slot, byte[] source) throws IOException {
+        return uploadProgram(slot, source, false);
+    }
+
+    /**
+     * As above, but allowOverwrite lets the caller replace a program
+     * that is already there. Only pass true once a backup has been
+     * taken, because open-for-write empties the file first.
+     */
+    public String uploadProgram(int slot, byte[] source, boolean allowOverwrite)
+            throws IOException {
         if (!connected) return "not connected";
         if (slot < 1 || slot > 10) return "program slots run from 1 to 10";
         if (source == null || source.length == 0) return "there is nothing to upload";
         if (source.length > 0xFFFF) return "that program is too large to send in one write";
 
-        Boolean taken = programSlotTaken(slot);
-        if (taken == null) {
-            return "could not read the programs directory, so nothing was written";
-        }
-        if (taken.booleanValue()) {
-            return "slot " + slot + " already holds a program. Nothing was written - "
-                    + "pick an empty slot.";
+        if (!allowOverwrite) {
+            Boolean taken = programSlotTaken(slot);
+            if (taken == null) {
+                return "could not read the programs directory, so nothing was written";
+            }
+            if (taken.booleanValue()) {
+                return "slot " + slot + " already holds a program. Nothing was written - "
+                        + "pick an empty slot, or use Replace.";
+            }
         }
 
         String path = Proto.programPath(slot);
@@ -920,6 +932,130 @@ public class IqbotClient implements ChunkReader.Listener {
             if (!ok) return "the robot rejected the write, status " + status;
         }
         log("uploaded " + source.length + " bytes to " + path);
+        return null;
+    }
+
+    /* ---- reading files back off the robot ---- */
+
+    private byte[] fileData;
+    private boolean fileDataSeen;
+
+    public void onFileData(int token, byte[] data) {
+        synchronized (fileSignal) {
+            fileData = data;
+            fileDataSeen = true;
+            fileSignal.notifyAll();
+        }
+    }
+
+    /**
+     * Reads a file off the robot. Paths are relative to /mnt/disk, so
+     * "programs/program3.c" is slot 3's source. Returns null if the robot
+     * would not open it.
+     */
+    public byte[] downloadFile(String relPath) throws IOException {
+        if (!connected) throw new IOException("not connected");
+        synchronized (fileLock) {
+            int token = openPath(Proto.FILE_MODE_READ, relPath);
+            if (token < 0) return null;
+            java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+            try {
+                for (int round = 0; round < 64; round++) {
+                    synchronized (fileSignal) {
+                        fileResultSeen = false;
+                        dirEntrySeen = false;
+                        fileDataSeen = false;
+                        fileData = null;
+                    }
+                    writer.sendFileRead(token, 0xFFFF);
+                    if (!awaitData(FILE_WRITE_TIMEOUT_MS)) {
+                        log("read timed out after " + all.size() + " bytes of " + relPath);
+                        break;
+                    }
+                    if (!fileDataSeen) break;          /* a result instead: done */
+                    byte[] part = fileData;
+                    if (part == null || part.length == 0) break;
+                    all.write(part);
+                    if (part.length < 0xFFFF) break;   /* short read: end of file */
+                }
+            } finally {
+                closeHandle(token);
+            }
+            byte[] out = all.toByteArray();
+            log("read " + out.length + " bytes from " + relPath);
+            return out;
+        }
+    }
+
+    /** Like awaitFile but also wakes for a FILE_DATA. */
+    private boolean awaitData(int timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        synchronized (fileSignal) {
+            while (!fileResultSeen && !dirEntrySeen && !fileDataSeen && connected) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) return false;
+                try {
+                    fileSignal.wait(left);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return fileResultSeen || dirEntrySeen || fileDataSeen;
+        }
+    }
+
+    /* ---- writing over, and emptying ---- */
+
+    /**
+     * Writes bytes to a path, replacing whatever is there. Open mode 2
+     * creates an empty file, so this truncates first: the caller is
+     * responsible for having a backup. Returns null on success.
+     */
+    public String writeFile(String relPath, byte[] data) throws IOException {
+        if (!connected) return "not connected";
+        if (data == null) return "nothing to write";
+        if (data.length > 0xFFFF) return "too large to send in one write";
+        synchronized (fileLock) {
+            int token = openPath(Proto.FILE_MODE_WRITE, relPath);
+            if (token < 0) return "the robot would not open " + relPath;
+            boolean answered = true;
+            boolean ok = true;
+            int status = 0;
+            if (data.length > 0) {
+                clearFileSignals();
+                writer.sendFileWrite(token, data, data.length);
+                answered = awaitFile(FILE_WRITE_TIMEOUT_MS);
+                ok = answered && fileResultSeen && fileStatus == Proto.FILE_OK;
+                status = fileStatus;
+            }
+            closeHandle(token);
+            if (!answered) return "the robot stopped answering during the write";
+            if (!ok) return "the robot rejected the write, status " + status;
+        }
+        log("wrote " + data.length + " bytes to " + relPath);
+        return null;
+    }
+
+    /**
+     * Empties a program slot.
+     *
+     * The protocol has no delete: the only way to clear something is to open
+     * it for writing, which creates an empty file, and close it again. The
+     * name therefore stays in the directory at zero bytes. Both the source
+     * and the compiled binary are emptied, so a stale binary cannot be run
+     * after the source is gone.
+     */
+    public String clearProgram(int slot) throws IOException {
+        if (slot < 1 || slot > 10) return "program slots run from 1 to 10";
+        String problem = writeFile(Proto.programPath(slot), new byte[0]);
+        if (problem != null) return problem;
+        String binary = Proto.PROGRAM_DIR + "/program" + slot;
+        String second = writeFile(binary, new byte[0]);
+        if (second != null) {
+            return "the source was emptied but the compiled binary was not: " + second;
+        }
+        log("emptied slot " + slot);
         return null;
     }
 }

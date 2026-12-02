@@ -328,9 +328,17 @@ answer is a `47` with flag 0 or a `42`, then close.
 SETUP capability mask the robot ignores all of the above. A granted mask of
 `0x49` is registers, video and transfer together.
 
-Writing is append-only against an open handle, so an upload that must not
-clobber anything has to check the directory first - there is no
-"create only if absent" mode.
+Two things the official library documentation settles. Opening with mode 2
+**creates an empty file**, so writing to a path that exists truncates it
+first - there is no "create only if absent" mode, which is why an upload
+that must not clobber anything has to list the directory itself. And a
+relative path reaches the read-write flash partition while an **absolute
+path reaches anywhere** on the robot's filesystem.
+
+**There is no delete.** The whole transfer interface is open, close, read,
+write and directory listing; the library exposes only `openInputStream` and
+`openOutputStream`. The nearest thing to removing a file is opening it for
+writing and closing it again, which leaves the name in place at zero bytes.
 
 ## A polling loop that works
 

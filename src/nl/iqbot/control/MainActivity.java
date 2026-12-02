@@ -1547,9 +1547,9 @@ public class MainActivity extends Activity
 
         TextView note = new TextView(this);
         note.setText("Programs live in /mnt/disk/programs on the robot. Upload "
-                + "checks the slot first and refuses if anything is already "
-                + "there, so nothing you have can be overwritten. There is no "
-                + "delete here at all.");
+                + "refuses a slot that is already taken - use Replace to "
+                + "overwrite one deliberately. Replace, Restore and Clear copy "
+                + "the slot to the phone first, and each needs two taps.");
         note.setTextSize(11f);
         note.setTextColor(Color.GRAY);
         root.addView(note);
@@ -1571,6 +1571,8 @@ public class MainActivity extends Activity
         button(ur, "Upload", new Runnable() {
             public void run() { uploadPatrol(); }
         });
+
+        buildBackupSection(root);
     }
 
     private void listPrograms() {
@@ -1622,5 +1624,229 @@ public class MainActivity extends Activity
         ui.post(new Runnable() {
             public void run() { dirView.setText(s); }
         });
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* backup, restore, replace and clear                                  */
+    /*                                                                     */
+    /* Everything destructive takes a backup to the phone first and gives  */
+    /* up if that backup cannot be written, and everything destructive     */
+    /* needs two taps.                                                     */
+    /* ------------------------------------------------------------------ */
+
+    private String armedAction;
+    private long armedAt;
+
+    /** First tap arms, second tap within 15 seconds goes ahead. */
+    private boolean confirmed(String action, String warning) {
+        long now = System.currentTimeMillis();
+        if (action.equals(armedAction) && now - armedAt < 15000) {
+            armedAction = null;
+            return true;
+        }
+        armedAction = action;
+        armedAt = now;
+        setDir(warning + "\n\nTap the same button again within 15 seconds to confirm.");
+        return false;
+    }
+
+    private java.io.File backupDir() {
+        java.io.File d = new java.io.File(getExternalFilesDir(null), "backups");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private java.io.File newestBackup(int slot) {
+        java.io.File[] all = backupDir().listFiles();
+        if (all == null) return null;
+        String prefix = "program" + slot + "-";
+        java.io.File best = null;
+        for (int i = 0; i < all.length; i++) {
+            if (!all[i].getName().startsWith(prefix)) continue;
+            // An empty backup is never worth restoring, and one can be left
+            // behind by backing up a slot that was already cleared.
+            if (all[i].length() == 0) continue;
+            if (best == null || all[i].lastModified() > best.lastModified()) best = all[i];
+        }
+        return best;
+    }
+
+    /**
+     * Copies a slot to the phone. Returns the file written, or null if the
+     * robot has nothing there. Throws if the copy itself fails, so callers
+     * can treat that as "do not proceed".
+     */
+    private java.io.File backupSlot(IqbotClient c, int slot) throws IOException {
+        byte[] data = c.downloadFile(Proto.programPath(slot));
+        if (data == null) return null;
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss",
+                java.util.Locale.UK).format(new java.util.Date());
+        java.io.File f = new java.io.File(backupDir(), "program" + slot + "-" + stamp + ".c");
+        java.io.FileOutputStream os = new java.io.FileOutputStream(f);
+        try {
+            os.write(data);
+        } finally {
+            os.close();
+        }
+        return f;
+    }
+
+    private void buildBackupSection(LinearLayout root) {
+        subLabel(root, "Backup and restore");
+        TextView note = new TextView(this);
+        note.setText("Copies go to Android/data/nl.iqbot.control/files/backups on "
+                + "the phone, reachable over USB. Replace and Clear back the slot "
+                + "up first and stop if that fails. Clear empties the file rather "
+                + "than removing it: the protocol has no delete.");
+        note.setTextSize(11f);
+        note.setTextColor(Color.GRAY);
+        root.addView(note);
+
+        LinearLayout br = row(root);
+        button(br, "Backup", new Runnable() {
+            public void run() { backupOnly(); }
+        });
+        button(br, "Restore", new Runnable() {
+            public void run() { restoreSlot(); }
+        });
+
+        LinearLayout dr = row(root);
+        button(dr, "Replace", new Runnable() {
+            public void run() { replaceSlot(); }
+        });
+        button(dr, "Clear", new Runnable() {
+            public void run() { clearSlot(); }
+        });
+    }
+
+    private int slotOrComplain() {
+        int slot = parseInt(slotField.getText().toString(), -1);
+        if (slot < 1 || slot > 10) {
+            toast("Program slots run from 1 to 10");
+            return -1;
+        }
+        return slot;
+    }
+
+    private void backupOnly() {
+        final int slot = slotOrComplain();
+        if (slot < 0) return;
+        setDir("copying slot " + slot + " to the phone...");
+        send("backup", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                java.io.File f = backupSlot(c, slot);
+                if (f == null) {
+                    setDir("Slot " + slot + " has nothing to back up.");
+                    return;
+                }
+                setDir("Saved " + f.length() + " bytes to\n" + f.getName());
+                log("backed up slot " + slot + " to " + f.getAbsolutePath());
+            }
+        });
+    }
+
+    private void restoreSlot() {
+        final int slot = slotOrComplain();
+        if (slot < 0) return;
+        final java.io.File f = newestBackup(slot);
+        if (f == null) {
+            setDir("No backup on the phone for slot " + slot + ".");
+            return;
+        }
+        if (!confirmed("restore" + slot,
+                "Restore " + f.getName() + " into slot " + slot
+                        + "? Whatever is in that slot now will be replaced.")) {
+            return;
+        }
+        setDir("restoring " + f.getName() + "...");
+        send("restore", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                byte[] data = readLocal(f);
+                java.io.File safety = backupSlot(c, slot);
+                String problem = c.uploadProgram(slot, data, true);
+                if (problem != null) {
+                    setDir("Not restored: " + problem);
+                    return;
+                }
+                setDir("Restored " + data.length + " bytes into slot " + slot
+                        + (safety == null ? "" : "\nPrevious contents saved as "
+                                + safety.getName())
+                        + "\nSelect " + slot + ", then Compile, then Run.");
+            }
+        });
+    }
+
+    private void replaceSlot() {
+        final int slot = slotOrComplain();
+        if (slot < 0) return;
+        if (!confirmed("replace" + slot,
+                "Overwrite slot " + slot + " with the patrol program? The current "
+                        + "contents are copied to the phone first.")) {
+            return;
+        }
+        setDir("replacing slot " + slot + "...");
+        send("replace", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                java.io.File safety = backupSlot(c, slot);
+                String problem = c.uploadProgram(slot, PatrolProgram.source(), true);
+                if (problem != null) {
+                    setDir("Not replaced: " + problem);
+                    return;
+                }
+                setDir("Slot " + slot + " now holds the patrol program."
+                        + (safety == null ? "" : "\nOld contents saved as "
+                                + safety.getName()));
+            }
+        });
+    }
+
+    private void clearSlot() {
+        final int slot = slotOrComplain();
+        if (slot < 0) return;
+        if (!confirmed("clear" + slot,
+                "Empty slot " + slot + "? The source and its compiled binary are "
+                        + "both set to zero bytes. A copy is saved to the phone "
+                        + "first, so it can be restored.")) {
+            return;
+        }
+        setDir("emptying slot " + slot + "...");
+        send("clear", new Command() {
+            public void run(IqbotClient c) throws IOException {
+                java.io.File safety = backupSlot(c, slot);
+                if (safety == null) {
+                    setDir("Slot " + slot + " looks empty already. Nothing done.");
+                    return;
+                }
+                if (safety.length() == 0) {
+                    setDir("Slot " + slot + " is already empty. Nothing done.");
+                    return;
+                }
+                String problem = c.clearProgram(slot);
+                if (problem != null) {
+                    setDir("Not cleared: " + problem
+                            + "\nYour copy is safe as " + safety.getName());
+                    return;
+                }
+                setDir("Slot " + slot + " emptied. Saved as " + safety.getName()
+                        + " on the phone, restore it with Restore.");
+                log("cleared slot " + slot + ", backup " + safety.getAbsolutePath());
+            }
+        });
+    }
+
+    private static byte[] readLocal(java.io.File f) throws IOException {
+        java.io.FileInputStream in = new java.io.FileInputStream(f);
+        try {
+            byte[] out = new byte[(int) f.length()];
+            int off = 0;
+            while (off < out.length) {
+                int n = in.read(out, off, out.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+            return out;
+        } finally {
+            in.close();
+        }
     }
 }

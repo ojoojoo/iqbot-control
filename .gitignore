@@ -19,3 +19,7 @@ build/
 /filesection.txt
 /filesui.txt
 /docpatch*.py
+/rw*.py
+/rw.txt
+/rwui.txt
+/rwuipatch.py
