@@ -14,3 +14,8 @@ build/
 /patch*.py
 /docpatch.py
 /newsections.txt
+/filepatch*.py
+/uipatch.py
+/filesection.txt
+/filesui.txt
+/docpatch*.py
