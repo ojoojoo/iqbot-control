@@ -303,6 +303,35 @@ control, send both rows as raw bytes, then tell the display to refresh:
 Both rows must be exactly 16 characters. The robot cannot write to its own
 display while you hold control, so hand it back when you are done.
 
+## Files on the robot's disk
+
+Paths are relative to `/mnt/disk`, so `programs/program3.c` is the source
+behind program slot 3 and `""` is the disk root. `..` escapes it, which is how
+the PC remote reaches `../mmc` and `../usb`.
+
+| direction | bytes | meaning |
+|---|---|---|
+| to robot | `40` `mode` `len` + path | open: mode 1 read, 2 write, 16 directory |
+| from robot | `42` `token` `status` | result of any file command; status 0 is success, `token` is the handle |
+| to robot | `43` `token` `lenLo` `lenHi` + data | write, little-endian length |
+| to robot | `44` `token` ... | read |
+| from robot | `45` ... | file data |
+| to robot | `46` `token` | next directory entry |
+| from robot | `47` `flag` `type` `nameLen` + name | one entry; flag 0 means no more, and then no name follows |
+| to robot | `41` `token` | close |
+
+Every command is answered with a `42`, so a transfer is a lockstep exchange.
+A directory listing is: open with mode 16, then `46` repeatedly until the
+answer is a `47` with flag 0 or a `42`, then close.
+
+**The handshake has to ask for it.** Without `CAP_TRANSFER` (bit 64) in the
+SETUP capability mask the robot ignores all of the above. A granted mask of
+`0x49` is registers, video and transfer together.
+
+Writing is append-only against an open handle, so an upload that must not
+clobber anything has to check the directory first - there is no
+"create only if absent" mode.
+
 ## A polling loop that works
 
 The PC remote polls on a timer, and it is a good model:

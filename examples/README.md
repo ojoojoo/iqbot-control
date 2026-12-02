@@ -16,11 +16,14 @@ by whatever came with the robot, so new work goes in 3 and up.
 
 ## Getting one onto the robot
 
-The Android app can select, compile, run and stop a program, but it cannot
-upload one yet - that needs the file-transfer part of the protocol
-(chunks 40 to 46), which isn't implemented here. Until it is, upload with
-the PC remote's file explorer and put the file in `/mnt/disk/programs/`
-under the right name.
+The Android app can do this itself, under **Programs on the robot**:
+**List programs** shows what the robot has, and **Upload** writes the
+bundled patrol program into the slot you name.
+
+Upload reads the robot's own directory first and gives up if that slot is
+already taken, so an existing program cannot be replaced or truncated, and
+the app has no delete command at all. To remove something you need the PC
+remote's file explorer - deliberately.
 
 ## Running it
 

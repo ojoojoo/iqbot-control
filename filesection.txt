@@ -1,0 +1,177 @@
+
+    /* ------------------------------------------------------------------ */
+    /* file transfer                                                       */
+    /*                                                                     */
+    /* Nothing here deletes or truncates anything on the robot. There is   */
+    /* no delete command in this client at all, and a program slot that is */
+    /* already occupied is reported back to the caller rather than being   */
+    /* written over.                                                       */
+    /* ------------------------------------------------------------------ */
+
+    private final Object fileLock = new Object();
+    private final Object fileSignal = new Object();
+    private int fileToken = -1;
+    private int fileStatus = -1;
+    private boolean fileResultSeen;
+    private boolean dirEntrySeen;
+    private int dirFlag;
+    private int dirType;
+    private String dirName = "";
+
+    public void onFileResult(int token, int status) {
+        synchronized (fileSignal) {
+            fileToken = token;
+            fileStatus = status;
+            fileResultSeen = true;
+            fileSignal.notifyAll();
+        }
+    }
+
+    public void onDirEntry(int flag, int type, String name) {
+        synchronized (fileSignal) {
+            dirFlag = flag;
+            dirType = type;
+            dirName = (name == null) ? "" : name;
+            dirEntrySeen = true;
+            fileSignal.notifyAll();
+        }
+    }
+
+    private void clearFileSignals() {
+        synchronized (fileSignal) {
+            fileResultSeen = false;
+            dirEntrySeen = false;
+        }
+    }
+
+    /** Waits for either a FILE_RESULT or a DIR_ENTRY. */
+    private boolean awaitFile(int timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        synchronized (fileSignal) {
+            while (!fileResultSeen && !dirEntrySeen && connected) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) return false;
+                try {
+                    fileSignal.wait(left);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return fileResultSeen || dirEntrySeen;
+        }
+    }
+
+    /** Opens a path on the robot's disk; returns its handle, or -1. */
+    private int openPath(int mode, String path) throws IOException {
+        clearFileSignals();
+        writer.sendFileOpen(mode, path);
+        if (!awaitFile(FILE_TIMEOUT_MS)) {
+            log("no answer opening " + path);
+            return -1;
+        }
+        if (!fileResultSeen) {
+            log("unexpected reply while opening " + path);
+            return -1;
+        }
+        if (fileStatus != Proto.FILE_OK) {
+            log("robot refused to open " + path + ", status " + fileStatus);
+            return -1;
+        }
+        return fileToken;
+    }
+
+    private void closeHandle(int token) {
+        try {
+            clearFileSignals();
+            writer.sendFileClose(token);
+            awaitFile(FILE_TIMEOUT_MS);
+        } catch (IOException e) {
+            log("close failed: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Lists a directory relative to /mnt/disk. Returns null if the robot
+     * would not open it; an empty list means it is there but empty.
+     */
+    public List<String> listDirectory(String relPath) throws IOException {
+        if (!connected) throw new IOException("not connected");
+        synchronized (fileLock) {
+            int token = openPath(Proto.FILE_MODE_DIR, relPath);
+            if (token < 0) return null;
+            List<String> names = new ArrayList<String>();
+            try {
+                for (int guard = 0; guard < 512; guard++) {
+                    clearFileSignals();
+                    writer.sendDirNext(token);
+                    if (!awaitFile(FILE_TIMEOUT_MS)) {
+                        log("directory listing timed out after " + names.size() + " entries");
+                        return names;
+                    }
+                    if (fileResultSeen) break;      /* robot says that is all */
+                    if (dirFlag == 0) break;        /* end of the listing     */
+                    String n = dirName;
+                    if (n.length() > 0 && !n.equals(".") && !n.equals("..")) {
+                        names.add(dirType == 1 ? n : n + "/");
+                    }
+                }
+            } finally {
+                closeHandle(token);
+            }
+            return names;
+        }
+    }
+
+    /** True if the robot already has a file for this program slot. */
+    public Boolean programSlotTaken(int slot) throws IOException {
+        List<String> names = listDirectory(Proto.PROGRAM_DIR);
+        if (names == null) return null;
+        String target = "program" + slot + ".c";
+        for (int i = 0; i < names.size(); i++) {
+            if (names.get(i).equalsIgnoreCase(target)) return Boolean.TRUE;
+        }
+        return Boolean.FALSE;
+    }
+
+    /**
+     * Writes a program into a free slot.
+     *
+     * The slot is checked against the robot's own directory listing first and
+     * the upload is abandoned if anything is already there, so an existing
+     * program cannot be replaced or truncated by this call. Returns null on
+     * success, or a sentence explaining why nothing was written.
+     */
+    public String uploadProgram(int slot, byte[] source) throws IOException {
+        if (!connected) return "not connected";
+        if (slot < 1 || slot > 10) return "program slots run from 1 to 10";
+        if (source == null || source.length == 0) return "there is nothing to upload";
+        if (source.length > 0xFFFF) return "that program is too large to send in one write";
+
+        Boolean taken = programSlotTaken(slot);
+        if (taken == null) {
+            return "could not read the programs directory, so nothing was written";
+        }
+        if (taken.booleanValue()) {
+            return "slot " + slot + " already holds a program. Nothing was written - "
+                    + "pick an empty slot.";
+        }
+
+        String path = Proto.programPath(slot);
+        synchronized (fileLock) {
+            int token = openPath(Proto.FILE_MODE_WRITE, path);
+            if (token < 0) return "the robot would not open " + path;
+
+            clearFileSignals();
+            writer.sendFileWrite(token, source, source.length);
+            boolean answered = awaitFile(FILE_WRITE_TIMEOUT_MS);
+            boolean ok = answered && fileResultSeen && fileStatus == Proto.FILE_OK;
+            int status = fileStatus;
+            closeHandle(token);
+
+            if (!answered) return "the robot stopped answering during the write";
+            if (!ok) return "the robot rejected the write, status " + status;
+        }
+        log("uploaded " + source.length + " bytes to " + path);
+        return null;
+    }

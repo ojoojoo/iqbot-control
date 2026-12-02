@@ -33,6 +33,32 @@ public final class Proto {
     public static final int INTERNAL_DATA2   = 32;
     public static final int INTERNAL_DATA3   = 33;
 
+    /* ---- file transfer, as the PC remote drives it ----
+     * Paths are relative to /mnt/disk, so "programs/program3.c" is the file
+     * behind program slot 3. ".." escapes that directory. */
+    public static final int FILE_OPEN   = 40;
+    public static final int FILE_CLOSE  = 41;
+    public static final int FILE_RESULT = 42;
+    public static final int FILE_WRITE  = 43;
+    public static final int FILE_READ   = 44;
+    public static final int FILE_DATA   = 45;
+    public static final int DIR_NEXT    = 46;
+    public static final int DIR_ENTRY   = 47;
+
+    public static final int FILE_MODE_READ  = 1;
+    public static final int FILE_MODE_WRITE = 2;
+    public static final int FILE_MODE_DIR   = 16;
+
+    /** Status byte of FILE_RESULT: 0 is the only success. */
+    public static final int FILE_OK = 0;
+
+    public static final String PROGRAM_DIR = "programs";
+
+    /** The file behind a program slot, as the robot names it. */
+    public static String programPath(int slot) {
+        return PROGRAM_DIR + "/program" + slot + ".c";
+    }
+
     /* ---- capability bits (communication.protocol.Capability) ---- */
     public static final int CAP_INTERNAL  = 1;
     public static final int CAP_BUS       = 2;

@@ -42,6 +42,15 @@ public class ChunkReader {
 
         void onVideoSetBlock(byte[] block);
 
+        /** Answer to every file command: the handle and a status, 0 = ok. */
+        void onFileResult(int token, int status);
+
+        /**
+         * One directory entry. flag 0 means there are no more, and in that
+         * case the robot sends no name after it.
+         */
+        void onDirEntry(int flag, int type, String name);
+
         void onUnknownChunk(int id);
     }
 
@@ -196,6 +205,35 @@ public class ChunkReader {
             case Proto.INTERNAL_WRITEERR:
                 if (l != null) l.onWriteError();
                 return true;
+
+            /* ---- file transfer ---- */
+
+            case Proto.FILE_RESULT:
+                if (!readBytes(buf2)) return false;
+                if (l != null) l.onFileResult(unsigned(buf2[0]), unsigned(buf2[1]));
+                return true;
+
+            case Proto.DIR_ENTRY: {
+                if (!readBytes(buf3)) return false;
+                int flag = unsigned(buf3[0]);
+                int type = unsigned(buf3[1]);
+                int nameLen = unsigned(buf3[2]);
+                String name = "";
+                if (flag > 0 && nameLen > 0) {
+                    byte[] nb = new byte[nameLen];
+                    if (!readBytes(nb)) return false;
+                    name = new String(nb, "US-ASCII");
+                }
+                if (l != null) l.onDirEntry(flag, type, name);
+                return true;
+            }
+
+            case Proto.FILE_DATA:
+                // Only arrives in answer to a FILE_READ, which this client
+                // never sends. Its length is not knowable from the header, so
+                // reading on would desynchronise the stream for good.
+                if (l != null) l.onUnknownChunk(id);
+                return false;
 
             default:
                 if (l != null) l.onUnknownChunk(id);

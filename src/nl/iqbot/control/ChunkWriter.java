@@ -38,6 +38,57 @@ public class ChunkWriter {
         o.flush();
     }
 
+    /* ---- file transfer ---- */
+
+    /** [40][mode][path length] followed by the path, relative to /mnt/disk. */
+    public synchronized void sendFileOpen(int mode, String path) throws IOException {
+        byte[] p = ascii(path);
+        if (p.length > 255) throw new IOException("path too long: " + path);
+        OutputStream o = out();
+        o.write(Proto.FILE_OPEN);
+        o.write(mode);
+        o.write(p.length);
+        o.write(p);
+        o.flush();
+    }
+
+    /** [41][token] */
+    public synchronized void sendFileClose(int token) throws IOException {
+        OutputStream o = out();
+        o.write(Proto.FILE_CLOSE);
+        o.write(token & 0xFF);
+        o.flush();
+    }
+
+    /** [43][token][length low][length high] followed by the data. */
+    public synchronized void sendFileWrite(int token, byte[] data, int len) throws IOException {
+        if (len < 0 || len > 0xFFFF) throw new IOException("bad write length " + len);
+        OutputStream o = out();
+        o.write(Proto.FILE_WRITE);
+        o.write(token & 0xFF);
+        o.write(len & 0xFF);
+        o.write((len >> 8) & 0xFF);
+        o.write(data, 0, len);
+        o.flush();
+    }
+
+    /** [46][token] - asks for the next entry of an open directory. */
+    public synchronized void sendDirNext(int token) throws IOException {
+        OutputStream o = out();
+        o.write(Proto.DIR_NEXT);
+        o.write(token & 0xFF);
+        o.flush();
+    }
+
+    private static byte[] ascii(String s) {
+        byte[] b = new byte[s.length()];
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            b[i] = (byte) (c > 127 ? '_' : c);
+        }
+        return b;
+    }
+
     /**
      * Writes bytes straight to the link. The LCD text command is not a
      * register write and has no helper of its own, so it goes out this way.
