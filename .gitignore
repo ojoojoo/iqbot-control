@@ -8,3 +8,9 @@ build/
 
 # local dev screenshots in the work folder
 /*.png
+
+# one-off patch scripts and backups from editing sessions
+*.bak
+/patch*.py
+/docpatch.py
+/newsections.txt

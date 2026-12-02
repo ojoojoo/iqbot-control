@@ -38,6 +38,16 @@ public class ChunkWriter {
         o.flush();
     }
 
+    /**
+     * Writes bytes straight to the link. The LCD text command is not a
+     * register write and has no helper of its own, so it goes out this way.
+     */
+    public synchronized void sendRaw(byte[] data) throws IOException {
+        OutputStream o = out();
+        o.write(data);
+        o.flush();
+    }
+
     public synchronized void sendPing() throws IOException {
         OutputStream o = out();
         o.write(Proto.PING);

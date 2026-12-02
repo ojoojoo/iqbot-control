@@ -96,6 +96,7 @@ regaddr = ((module & 7) << 5) | (register & 31)
 
 | module | number |
 |---|---|
+| system and camera | 0 |
 | head | 1 |
 | base | 2 |
 | voice | 3 |
@@ -104,6 +105,21 @@ regaddr = ((module & 7) << 5) | (register & 31)
 
 Voice and motherboard really do share module 3 and partition the register
 space: voice takes 1-6, 9 and 15, motherboard takes 7-8 and 10-14.
+
+### System and camera (module 0)
+
+Module 0 is not in the phone client's module list at all; the PC remote uses
+it for the camera, the on-board programs and the power mode.
+
+| reg | meaning |
+|---|---|
+| 1 | sight tracking, 1 on / 0 off |
+| 2 | programs: 0 stop, 1 run, 2 compile |
+| 3 | take a photo, write 1 |
+| 4 | program number to run |
+| 8 | camera auto: bit 1 auto exposure, bit 2 auto white balance |
+| 10 | power mode; 85 resets the robot |
+| 16, 17 | file-transfer paths and handles |
 
 ### Head (module 1)
 
@@ -137,8 +153,26 @@ LED bits: 1 left ear, 2 left eye yellow, 4 left eye red, 8 left eye green,
 | 11, 12 | drive speed left, right |
 | 13-16 | drive distance, two 16-bit values |
 
-Motion values in registers 1-4: 0 stop, 1 slow, 2 fast; 16 spin, 17/18/19/20
-spin 45/90/135/180 degrees; 32/33 soft left/right; 64/65 hard left/right.
+**Registers 1 and 2 (forward, backward)** take a mode byte:
+
+| value | meaning |
+|---|---|
+| 0 | stop |
+| 1 | go, normal speed |
+| 2 | go, quick |
+| 16 + speed | travel 50 cm and stop |
+| 32 + speed | use the per-wheel speeds in 2/11 and 2/12 |
+| 64 + speed | use the PID speed loop |
+
+**Registers 3 and 4 are the turns.** Register 3 turns clockwise, or arcs while
+driving forward; register 4 turns anticlockwise, or arcs while reversing:
+
+| value | meaning |
+|---|---|
+| 16 | spin on the spot |
+| 17, 18, 19, 20 | turn 45, 90, 135, 180 degrees |
+| 32, 33 | gentle arc left, right |
+| 64, 65 | tight arc left, right |
 
 The other six bits of register 5 are unidentified.
 
@@ -155,6 +189,11 @@ The other six bits of register 5 are unidentified.
 | 9, 10 | left, right tool - accepted but only pulse |
 | 11 | **left tool power: 255 on, 0 off** |
 | 12 | **right tool power** |
+
+The arm byte is **(steps << 3) | direction**: the low three bits carry the
+direction and the rest is how far to travel. Writing the bare direction (2 or
+4) starts the arm moving and it keeps going until a 0 stops it, which is what
+a press-and-hold button wants.
 
 Arm registers are motion commands, not positions: write 2 to start moving up
 and 0 to stop. A momentary button that sends the move on press and the stop on
@@ -177,6 +216,9 @@ tool for about half a second.
 | 6 | extra sound |
 | 9 | basic behaviour, bit mask |
 | 15 | parameter |
+
+The robot has **141 phrases and 17 sounds** burnt into it; both lists are in
+`Phrases.java` in this repository, with the index each one answers to.
 
 Register 1 is a single id space:
 
@@ -242,6 +284,24 @@ Three traps, all of which cost me time:
 
 Expect 0.4 to 0.6 fps at 160x120 and about 2 fps at 80x60. That is the
 Bluetooth 2.0 link, not the robot and not the decoder.
+
+## The LCD
+
+The chest display is the one thing that is not a register write. Ask for
+control, send both rows as raw bytes, then tell the display to refresh:
+
+```
+[19][109][16]              take control    (3/13 = 16)
+[35][2][43][17][11]        header for the top row
+<16 bytes>                 the top row, space padded to exactly 16
+[43][17][12]               header for the bottom row
+<16 bytes>                 the bottom row, space padded
+[19][109][17]              show it         (3/13 = 17)
+[19][109][1]               give control back
+```
+
+Both rows must be exactly 16 characters. The robot cannot write to its own
+display while you hold control, so hand it back when you are done.
 
 ## A polling loop that works
 

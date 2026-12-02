@@ -17,23 +17,24 @@ it, and neither manual mentions video.
 
 ## What it does
 
-- **Drive** - forward, backward, soft and hard turns, spin 45/90/135/180
-- **Head** - pan and tilt
-- **Eyes and ears** - all eight LEDs individually, plus blink
-- **Voice** - speak phrases, numbers and sounds, speak temperature, record and
-  play back the two message slots
+- **Drive** - forward, backward, gentle and tight arcs, spin, turns of 45, 90,
+  135 and 180 degrees, and a measured 50 cm move
+- **Head** - pan, tilt and centre
+- **Eyes and ears** - all eight LEDs individually, all on, all off, blink
+- **Voice** - all 141 built-in phrases and 17 sounds by name, say a number,
+  and the two recorded message slots
 - **Arms** - momentary up/down on both arms, hold to move, release to stop
 - **Body** - stand, sit, chassis motor
-- **Camera** - live video at 80x60, 160x120, selectable frame rate
-- **Sonar** - all three ultrasound sensors
-- **Obstacle avoidance** - the robot's own avoidance behaviour, on or off
+- **Camera** - live video at any of the seven sizes the robot supports, auto
+  exposure, auto white balance, sight tracking and stills
+- **Sonar** - all three ultrasound sensors, sonar power, obstacle avoidance
 - **Tool power** - both arm sockets, which is what powers the flashlight tool
 - **Navigation lights** - the wheel LEDs
-- **Behaviours** - whistle/clap wake-up, voice password, voice recognition,
-  sound output, ears, send-command
+- **Behaviours** - all six, by name
+- **LCD** - take control of the chest display and write both rows
+- **Programs** - select, compile, run and stop an on-board program
+- **Power** - sleep and reset
 - **Status** - both batteries as a percentage, temperatures
-- **Register explorer** - read or write any module/register pair by hand, which
-  is how several of the things above were found
 - **Protocol log** - every chunk sent and received
 
 ## Install

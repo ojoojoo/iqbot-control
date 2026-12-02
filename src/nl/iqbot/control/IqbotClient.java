@@ -189,6 +189,11 @@ public class IqbotClient implements ChunkReader.Listener {
         if (l != null) l.onConnected(capabilityMask, negotiatedSpeed);
     }
 
+    /** Raw bytes on the wire, for the LCD text command. */
+    public void sendRaw(byte[] data) throws IOException {
+        writer.sendRaw(data);
+    }
+
     public void disconnect() {
         if (socket == null) return;
         try {
