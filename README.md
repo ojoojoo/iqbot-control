@@ -15,6 +15,12 @@ can tell no released client ever displayed it - the video handler is present in
 the 2006 jar, fully implemented, but nothing in either shipped client ever calls
 it, and neither manual mentions video.
 
+Its sibling project [**iqbot-bridge**](https://github.com/ojoojoo/iqbot-bridge)
+puts the same protocol on a EUR 5 ESP32, which holds the Bluetooth link and
+serves a web page instead. That is the only way in for an iPhone, which has no
+Bluetooth Classic API at all, and it also runs the robot's own stored C-like
+programs from the browser.
+
 ## What it does
 
 - **Drive** - forward, backward, gentle and tight arcs, spin, turns of 45, 90,
